@@ -936,7 +936,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
                 if ok {
                     let (snapshot, _) = self.loadLocalUsage()
                     self.render(snapshot)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
                         self.refreshQuotas(force: true)
                     }
                 }

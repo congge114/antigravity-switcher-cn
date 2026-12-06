@@ -84,11 +84,20 @@ def osascript(script):
     return out
 
 def notify(msg, title="Antigravity 账号切换器", sound=True):
-    """Display a native desktop banner notification."""
+    """Display a native desktop banner notification (non-blocking)."""
     if sound:
         play_sound("Hero")
     if IS_MACOS:
-        osascript(f'display notification "{msg}" with title "{title}"')
+        safe_msg = str(msg).replace('\\', '\\\\').replace('"', '\\"')
+        safe_title = str(title).replace('\\', '\\\\').replace('"', '\\"')
+        try:
+            subprocess.Popen(
+                ['osascript', '-e', f'display notification "{safe_msg}" with title "{safe_title}"'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
     elif IS_LINUX:
         if shutil.which('notify-send'):
             subprocess.Popen(['notify-send', title, msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1343,7 +1352,7 @@ def collect_all_accounts_usage(force_refresh=False, low_risk=None):
         all_data[key] = dict(usage, is_snapshot=key != active_key and key not in updates and has_cached_quota(usage))
     return all_data, active_key
 
-def snapshot_active_account():
+def snapshot_active_account(allow_cli=True, max_age_secs=180, http_timeout=1.5):
     """Capture the outgoing account before changing the credential."""
     try:
         cache = read_usage_cache()
@@ -1363,7 +1372,7 @@ def snapshot_active_account():
             if not (QUOTA_WINDOWS.keys() <= usage.keys() and has_cached_quota(usage)):
                 return False
             fetched_ts = (cache.get('fetched_at') or {}).get(key)
-            if isinstance(fetched_ts, (int, float)) and time.time() - fetched_ts < 180:
+            if isinstance(fetched_ts, (int, float)) and time.time() - fetched_ts < max_age_secs:
                 return True
             return fresh_cached_quota(cache, key, usage)
 
@@ -1377,9 +1386,11 @@ def snapshot_active_account():
             fetched = cache['fetched_at']['当前账号']
         else:
             fetched = time.time()
-            usage = fetch_active_usage_via_cli(known_email=email) or fetch_antigravity_usage(
-                token, known_email=email, deadline=time.monotonic() + 1.5,
-            )
+            usage = fetch_active_usage_via_cli(known_email=email) if allow_cli else None
+            if not usage:
+                usage = fetch_antigravity_usage(
+                    token, known_email=email, deadline=time.monotonic() + http_timeout,
+                )
         if usage and has_cached_quota(usage) and get_current_keychain_token() == token:
             merge_usage_cache(key, unsaved_token_hash, checked_at,
                               {key: (usage, fetched, unsaved_token_hash)})
@@ -1681,12 +1692,12 @@ def _macos_antigravity_running(app_path):
         "/Applications/Antigravity IDE.app/Contents/MacOS/",
     ]))
 
-def _wait_for_exit(check_fn, timeout_secs):
+def _wait_for_exit(check_fn, timeout_secs, interval=0.08):
     deadline = time.monotonic() + timeout_secs
     while time.monotonic() < deadline:
         if not check_fn():
             return True
-        time.sleep(0.25)
+        time.sleep(interval)
     return not check_fn()
 
 def refresh_token_payload_if_needed(token_str, min_valid_secs=300):
@@ -1759,93 +1770,203 @@ def refresh_token_payload_if_needed(token_str, min_valid_secs=300):
     except Exception:
         return token_str, False
 
-def _spawn_macos_relaunch_watchdog(app_path, watch_secs=20.0):
-    """Watch the freshly launched Antigravity for up to watch_secs and auto-reopen once if it exits."""
-    main_bin = f"{app_path}/Contents/MacOS/Antigravity"
-    lock_path = os.path.join(ACCOUNTS_DIR, 'switch.lock')
-    watcher_code = (
-        "import os, subprocess, time, fcntl\n"
-        f"app_path = {app_path!r}\n"
-        f"main_bin = {main_bin!r}\n"
-        f"lock_path = {lock_path!r}\n"
-        "def running():\n"
-        "    r = subprocess.run(['ps', '-eo', 'comm='], capture_output=True, text=True)\n"
-        "    return any(line.strip() == main_bin for line in r.stdout.splitlines())\n"
-        "def switch_busy():\n"
-        "    try:\n"
-        "        f = open(lock_path, 'w')\n"
-        "        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-        "        fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
-        "        f.close()\n"
-        "        return False\n"
-        "    except OSError:\n"
-        "        return True\n"
-        "saw_up = False\n"
-        f"end = time.monotonic() + {float(watch_secs)}\n"
-        "while time.monotonic() < end:\n"
-        "    if running():\n"
-        "        saw_up = True\n"
-        "    elif saw_up:\n"
-        "        time.sleep(0.8)\n"
-        "        if not running() and not switch_busy():\n"
-        "            subprocess.run(['open', '-a', app_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        "        break\n"
-        "    time.sleep(0.5)\n"
-    )
+def _append_switch_log(msg):
+    """Append a secret-free diagnostic line to ~/.gemini/accounts/switch_debug.log."""
     try:
-        subprocess.Popen(
-            [sys.executable, '-c', watcher_code],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+        log_path = os.path.join(ACCOUNTS_DIR, 'switch_debug.log')
+        if os.path.exists(log_path) and os.path.getsize(log_path) > 65536:
+            try:
+                with open(log_path, 'r', encoding='utf-8', errors='replace') as rf:
+                    tail = rf.read()[-24576:]
+                with open(log_path, 'w', encoding='utf-8') as wf:
+                    wf.write(tail)
+            except OSError:
+                pass
+        now = time.time()
+        ts = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))}.{int((now % 1) * 1000):03d}"
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(f"[{ts}] {msg}\n")
     except OSError:
         pass
+
+def _should_add_powertools_debug_port():
+    """Return True if the agy-powertools plugin is installed and enabled."""
+    plugin_manifest = os.path.expanduser('~/.gemini/config/plugins/agy-powertools/plugin.json')
+    if not os.path.exists(plugin_manifest):
+        return False
+    config_path = os.path.expanduser('~/.gemini/config/config.json')
+    try:
+        if os.path.exists(config_path):
+            with open(config_path, 'r', encoding='utf-8') as f:
+                cfg = json.load(f)
+            pt_cfg = (cfg.get('plugins') or {}).get('agy-powertools')
+            if isinstance(pt_cfg, dict) and pt_cfg.get('enabled') is False:
+                return False
+    except (OSError, ValueError, TypeError):
+        pass
+    settings_path = os.path.expanduser('~/.gemini/antigravity/plugin_data/agy-powertools/settings.json')
+    try:
+        if os.path.exists(settings_path):
+            with open(settings_path, 'r', encoding='utf-8') as f:
+                st = json.load(f)
+            if isinstance(st, dict) and st.get('enabled') is False:
+                return False
+    except (OSError, ValueError, TypeError):
+        pass
+    return True
+
+def _capture_antigravity_launch_args(app_path):
+    """Capture extra CLI flags (e.g. --remote-debugging-port=0) from running Antigravity."""
+    args = []
+    if IS_MACOS:
+        prefixes = [
+            f"{app_path}/Contents/MacOS/Antigravity",
+            "/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity",
+        ]
+        code, out, _ = run_cmd(['ps', '-eo', 'pid=,args='])
+        if code == 0 and out:
+            for line in out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                cmd_str = parts[1].strip()
+                matched_prefix = None
+                for p in prefixes:
+                    if cmd_str == p or (cmd_str.startswith(p) and cmd_str[len(p):len(p) + 1].isspace()):
+                        matched_prefix = p
+                        break
+                if matched_prefix is not None:
+                    tail = cmd_str[len(matched_prefix):].strip()
+                    if tail:
+                        keep_next = False
+                        for token in tail.split():
+                            if token.startswith('-psn_'):
+                                keep_next = False
+                                continue
+                            if token.startswith('-'):
+                                args.append(token)
+                                keep_next = ('=' not in token and token in (
+                                    '--remote-debugging-port', '--proxy-server', '--proxy-bypass-list'
+                                ))
+                            elif keep_next:
+                                args.append(token)
+                                keep_next = False
+                    break
+
+    has_debug_port = any(
+        a == '--remote-debugging-port' or a.startswith('--remote-debugging-port=')
+        for a in args
+    )
+    if not has_debug_port and _should_add_powertools_debug_port():
+        args.append('--remote-debugging-port=0')
+    return args
+
+def _sync_antigravity_onboarding_email(email):
+    """Sync agy.onboarding.lastLoginUsername in app_storage.json while Antigravity is stopped."""
+    if not email or '@' not in email:
+        return
+    if IS_MACOS:
+        storage_path = os.path.expanduser('~/Library/Application Support/Antigravity/app_storage.json')
+    elif IS_LINUX:
+        storage_path = os.path.expanduser('~/.config/Antigravity/app_storage.json')
+    else:
+        return
+    try:
+        if not os.path.exists(storage_path) or os.path.islink(storage_path):
+            return
+        with open(storage_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get('agy.onboarding.lastLoginUsername') == email:
+            return
+        data['agy.onboarding.lastLoginUsername'] = email
+        parent = os.path.dirname(storage_path)
+        fd, tmp_path = tempfile.mkstemp(prefix='.app_storage.', suffix='.tmp', dir=parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as tf:
+                json.dump(data, tf, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, storage_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        _append_switch_log(f"synced app_storage.json lastLoginUsername={email}")
+    except (OSError, ValueError, TypeError):
+        pass
+
+def _quit_antigravity_macos(app_path):
+    """Quit all running Antigravity processes cleanly before touching credentials."""
+    import signal
+    main_prefixes = [
+        f"{app_path}/Contents/MacOS/Antigravity",
+        "/Applications/Antigravity IDE.app/Contents/MacOS/",
+    ]
+    all_prefixes = [
+        f"{app_path}/Contents/MacOS/Antigravity",
+        f"{app_path}/Contents/Frameworks/Antigravity Helper",
+        f"{app_path}/Contents/Resources/bin/language_server",
+        "/Applications/Antigravity IDE.app/Contents/MacOS/",
+    ]
+
+    main_pids = _macos_pids_matching(main_prefixes)
+    _append_switch_log(f"quit start: main_pids={main_pids}")
+    if main_pids:
+        # Signal ONLY the main Electron process with SIGTERM first (avoids macOS TCC prompts
+        # and triggers Electron's clean before-quit teardown for Helpers + language_server).
+        _macos_signal_pids(main_pids, signal.SIGTERM)
+        _wait_for_exit(lambda: bool(_macos_pids_matching(main_prefixes)), 7.0)
+
+    rem = _macos_pids_matching(all_prefixes)
+    if rem:
+        _append_switch_log(f"sending SIGTERM to remaining pids={rem}")
+        _macos_signal_pids(rem, signal.SIGTERM)
+        _wait_for_exit(lambda: bool(_macos_pids_matching(all_prefixes)), 3.0)
+
+    rem = _macos_pids_matching(all_prefixes)
+    if rem:
+        _append_switch_log(f"sending SIGKILL to stragglers={rem}")
+        _macos_signal_pids(rem, signal.SIGKILL)
+        _wait_for_exit(lambda: bool(_macos_pids_matching(all_prefixes)), 2.0)
+
+    # Wait briefly for SingletonLock & LaunchServices state to finish clearing
+    singleton_lock = os.path.expanduser('~/Library/Application Support/Antigravity/SingletonLock')
+    _wait_for_exit(lambda: os.path.lexists(singleton_lock), 2.5, interval=0.06)
+    if main_pids or rem:
+        time.sleep(0.18)
+    _append_switch_log(f"quit done: remaining={_macos_pids_matching(all_prefixes)} lock_exists={os.path.lexists(singleton_lock)}")
+
+def _launch_antigravity_macos(app_path, launch_args=None):
+    """Launch Antigravity preserving flags (such as --remote-debugging-port=0 for Powertools)."""
+    main_prefixes = [
+        f"{app_path}/Contents/MacOS/Antigravity",
+        "/Applications/Antigravity IDE.app/Contents/MacOS/",
+    ]
+    launch_args = list(launch_args or [])
+    cmd = ['open', '-a', app_path]
+    if launch_args:
+        cmd += ['--args', *launch_args]
+    _append_switch_log(f"launching {app_path} args={launch_args}")
+    run_cmd(cmd)
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        if _macos_pids_matching(main_prefixes):
+            _append_switch_log("launch confirmed")
+            return
+        time.sleep(0.1)
+    _append_switch_log("initial launch not detected, retrying open -a")
+    run_cmd(cmd)
 
 def restart_antigravity():
     """Gracefully quit Antigravity so locks/helpers clear, then relaunch reliably."""
     if IS_MACOS:
-        import signal
         app_path = get_antigravity_app_path()
-        main_prefixes = [
-            f"{app_path}/Contents/MacOS/Antigravity",
-            "/Applications/Antigravity IDE.app/Contents/MacOS/",
-        ]
-        all_prefixes = [
-            f"{app_path}/Contents/MacOS/Antigravity",
-            f"{app_path}/Contents/Frameworks/Antigravity Helper",
-            f"{app_path}/Contents/Resources/bin/language_server",
-            "/Applications/Antigravity IDE.app/Contents/MacOS/",
-        ]
-
-        # 1. Ask Antigravity to quit gracefully so Electron releases SingletonLock cleanly
-        if _macos_pids_matching(main_prefixes):
-            osascript('tell application "Antigravity" to quit')
-            _wait_for_exit(lambda: bool(_macos_pids_matching(main_prefixes)), 5.0)
-
-        # 2. Gentle SIGTERM for any remaining Antigravity processes
-        rem = _macos_pids_matching(all_prefixes)
-        if rem:
-            _macos_signal_pids(rem, signal.SIGTERM)
-            _wait_for_exit(lambda: bool(_macos_pids_matching(all_prefixes)), 2.5)
-
-        # 3. Last resort SIGKILL only for stubborn stragglers
-        rem = _macos_pids_matching(all_prefixes)
-        if rem:
-            _macos_signal_pids(rem, signal.SIGKILL)
-            _wait_for_exit(lambda: bool(_macos_pids_matching(all_prefixes)), 2.0)
-
-        # Wait briefly for LaunchServices and Electron locks to finish clearing
-        time.sleep(1.0)
-        run_cmd(['open', '-a', app_path])
-
-        # Verify initial startup and keep a short detached watchdog in case Antigravity
-        # exits once (~5-15s later) after detecting the swapped account.
-        time.sleep(2.5)
-        if not _macos_pids_matching(main_prefixes):
-            run_cmd(['open', '-a', app_path])
-        _spawn_macos_relaunch_watchdog(app_path, watch_secs=20.0)
+        launch_args = _capture_antigravity_launch_args(app_path)
+        _quit_antigravity_macos(app_path)
+        _launch_antigravity_macos(app_path, launch_args=launch_args)
     elif IS_LINUX:
+        extra_args = ['--remote-debugging-port=0'] if _should_add_powertools_debug_port() else []
         run_cmd(['pkill', '-9', '-f', "language_server"])
         run_cmd(['pkill', '-9', '-x', "antigravity"])
         run_cmd(['pkill', '-9', '-x', "antigravity-ide"])
@@ -1853,11 +1974,11 @@ def restart_antigravity():
         run_cmd(['pkill', '-9', '-f', "/opt/Antigravity"])
         time.sleep(1)
         app_path = get_antigravity_app_path()
-        if shutil.which('gtk-launch'):
+        if not extra_args and shutil.which('gtk-launch'):
             run_cmd(['gtk-launch', 'antigravity'])
         else:
             try:
-                subprocess.Popen([app_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                subprocess.Popen([app_path, *extra_args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             except Exception:
                 pass
 
@@ -1891,9 +2012,33 @@ def switch_to_account(account_key):
             token = f.read().strip()
 
         notify(f"正在切换到 {account_key}，请稍候...", sound=False)
-        snapshot_active_account()
+        _append_switch_log(f"=== switch_to_account target={account_key} ===")
 
-        # Sync the outgoing account's refreshed Keychain token back to its local .token file
+        # Overlap outgoing fast HTTP snapshot (never slow CLI!) and target token pre-refresh
+        # with Antigravity shutdown so clicking an account starts closing Antigravity immediately.
+        macos_app_path = get_antigravity_app_path() if IS_MACOS else None
+        macos_launch_args = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            snapshot_future = pool.submit(
+                snapshot_active_account, allow_cli=False, max_age_secs=600, http_timeout=1.2
+            )
+            refresh_future = pool.submit(refresh_token_payload_if_needed, token)
+
+            if IS_MACOS:
+                macos_launch_args = _capture_antigravity_launch_args(macos_app_path)
+                _append_switch_log(f"captured launch_args={macos_launch_args}")
+                _quit_antigravity_macos(macos_app_path)
+
+            try:
+                snapshot_future.result(timeout=1.5)
+            except Exception:
+                pass
+            try:
+                fresh_token, refreshed = refresh_future.result(timeout=5.0)
+            except Exception:
+                fresh_token, refreshed = token, False
+
+        # Sync the outgoing account's latest Keychain token back to its local .token file
         curr_tok = get_current_keychain_token()
         if curr_tok:
             for k, v in manifest.items():
@@ -1904,28 +2049,37 @@ def switch_to_account(account_key):
                         if tokens_same_account(curr_tok, saved, v.get('email') or k) and curr_tok != saved:
                             with open(tf, 'w') as sf:
                                 sf.write(curr_tok)
+                            _append_switch_log(f"synced outgoing token for {k}")
                             break
                     except OSError:
                         pass
 
-        # Pre-refresh target access_token if expired so Antigravity boots with a fresh session
-        fresh_token, refreshed = refresh_token_payload_if_needed(token)
+        # Apply pre-refreshed target access_token if refreshed
         if refreshed:
             token = fresh_token
+            _append_switch_log(f"pre-refreshed target token for {account_key}")
             try:
                 with open(token_file, 'w') as tf_out:
                     tf_out.write(token)
             except OSError:
                 pass
 
-        # Write to OS credential store
+        # Write to OS credential store while Antigravity is fully stopped
         ok, err = set_keychain_token(token)
         if not ok:
+            _append_switch_log(f"set_keychain_token failed: {err}")
             ui_alert("错误", f"更新系统钥匙串失败：{err}", is_critical=True)
             return False
+        _append_switch_log("set_keychain_token OK")
 
-        # Restart Antigravity
-        restart_antigravity()
+        target_email = manifest[account_key].get('email') or account_key
+        _sync_antigravity_onboarding_email(target_email)
+
+        # Launch Antigravity with the swapped credentials and preserved launch flags
+        if IS_MACOS:
+            _launch_antigravity_macos(macos_app_path, launch_args=macos_launch_args)
+        else:
+            restart_antigravity()
 
         play_sound("Hero")
         notify(f"已切换到 {account_key}！", sound=False)

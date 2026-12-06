@@ -1268,12 +1268,20 @@ def preserve_gemini_weekly(usage, cached):
     if usage.get('gemini_weekly'):
         return usage
     quota = cached.get('gemini_weekly')
-    if usage_percentage(quota) is not None:
+    pct = usage_percentage(quota)
+    if pct is not None:
         countdown, reset_time, seconds, iso = format_countdown(quota.get('reset_iso'))
         if seconds > 0:
             usage = dict(usage, gemini_weekly=dict(quota, resets_in=countdown, reset_time=reset_time,
                                                  reset_secs=seconds, reset_iso=iso))
             set_compatibility_quotas(usage)
+        elif not iso and round(pct) >= 100:
+            g5 = usage_percentage(usage.get('gemini_5h'))
+            if g5 is None or round(g5) >= 100:
+                usage = dict(usage, gemini_weekly=dict(quota, remaining_pct=100, used_pct=0,
+                                                     resets_in=countdown, reset_time=reset_time,
+                                                     reset_secs=0, reset_iso=''))
+                set_compatibility_quotas(usage)
     return usage
 
 def fresh_cached_quota(cache, key, usage):

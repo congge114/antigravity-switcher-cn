@@ -428,11 +428,15 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private var rowsView: NSScrollView?
     private var refreshButton: NSButton!
     private var lowRiskButton: NSButton!
+    private var autoRefreshButton: NSButton!
     private var lowRiskMode = true
+    private var autoRefreshEnabled = true
+    private var autoRefreshTimer: Timer?
+    private let autoRefreshInterval: TimeInterval = 60.0
     private var visibleAccounts: [QuotaAccount]?
     private var refreshing = false
     private var isSwitching = false
-    private var pendingRefresh: (force: Bool, queryAll: Bool)?
+    private var pendingRefresh: (force: Bool, queryAll: Bool, activeOnly: Bool)?
     private var outsideClickMonitor: Any?
     private var localEventMonitor: Any?
 
@@ -535,6 +539,26 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         return values.min()
     }
 
+    private func statusToolTip(from snapshot: UsageSnapshot) -> String {
+        guard let activeKey = snapshot.activeKey else {
+            return "Antigravity 账号切换器"
+        }
+        guard let active = snapshot.accounts.first(where: \.isActive) else {
+            return "Antigravity 账号切换器 [\(activeKey)]"
+        }
+        var parts: [String] = []
+        if let g5 = active.gemini5h?.pct {
+            parts.append("Gemini \(Int(round(g5)))%")
+        }
+        if let c5 = active.claude5h?.pct {
+            parts.append("Claude \(Int(round(c5)))%")
+        }
+        if parts.isEmpty {
+            return "Antigravity 账号切换器 [\(activeKey)]"
+        }
+        return "Antigravity 账号切换器 [\(activeKey)] • \(parts.joined(separator: " / "))"
+    }
+
     func setup() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -555,13 +579,20 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
 
         let title = NSTextField(labelWithString: "Antigravity 账号额度")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.frame = NSRect(x: 22, y: 0, width: 280, height: 20)
+        title.frame = NSRect(x: 22, y: 0, width: 220, height: 20)
         title.autoresizingMask = [.minYMargin]
         content.view.addSubview(title)
 
+        autoRefreshButton = NSButton(checkboxWithTitle: "自动刷新", target: self, action: #selector(onAutoRefreshChanged))
+        autoRefreshButton.toolTip = "每 1 分钟自动刷新当前登录账号的额度并更新菜单栏圆环（不查询其他未登录账号）"
+        autoRefreshButton.frame = NSRect(x: width - 274, y: 0, width: 86, height: 26)
+        autoRefreshButton.autoresizingMask = [.minYMargin]
+        content.view.addSubview(autoRefreshButton)
+        updateAutoRefreshSetting()
+
         lowRiskButton = NSButton(checkboxWithTitle: "低风险", target: self, action: #selector(onLowRiskChanged))
         lowRiskButton.toolTip = "低风险模式：仅查询当前登录账号，其他账号保留退出时额度并本地自动推算重置倒计时，避免多号轮询风控"
-        lowRiskButton.frame = NSRect(x: width - 186, y: 0, width: 78, height: 26)
+        lowRiskButton.frame = NSRect(x: width - 182, y: 0, width: 76, height: 26)
         lowRiskButton.autoresizingMask = [.minYMargin]
         content.view.addSubview(lowRiskButton)
         updateLowRiskSetting()
@@ -599,6 +630,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
 
         content.view.frame.size = NSSize(width: width, height: 128)
         title.frame.origin.y = 95
+        autoRefreshButton.frame.origin.y = 93
         lowRiskButton.frame.origin.y = 93
         refreshButton.frame.origin.y = 93
 
@@ -614,12 +646,65 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
             name: NSApplication.didResignActiveNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(onSystemWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(onSystemDidWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
 
         // Initialize menu bar icon ring with cached active 5h quota immediately on startup
-        let (initialSnapshot, _) = loadLocalUsage()
+        let (initialSnapshot, initialNeedsRefresh) = loadLocalUsage()
         if let button = statusItem.button {
             button.image = makeMenuBarIcon(remainingPct: activeRemainingPct(from: initialSnapshot))
-            button.toolTip = initialSnapshot.activeKey.map { "Antigravity 账号切换器 [\($0)]" } ?? "Antigravity 账号切换器"
+            button.toolTip = statusToolTip(from: initialSnapshot)
+        }
+        scheduleAutoRefreshTimer()
+        if autoRefreshEnabled && initialNeedsRefresh {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self = self, self.autoRefreshEnabled, !self.isSwitching, !self.refreshing else { return }
+                self.refreshQuotas(force: false, queryAll: false, activeOnly: true)
+            }
+        }
+    }
+
+    private func stopAutoRefreshTimer() {
+        autoRefreshTimer?.invalidate()
+        autoRefreshTimer = nil
+    }
+
+    private func scheduleAutoRefreshTimer() {
+        stopAutoRefreshTimer()
+        guard autoRefreshEnabled else { return }
+        let timer = Timer(timeInterval: autoRefreshInterval, repeats: true) { [weak self] _ in
+            self?.onAutoRefreshTick()
+        }
+        timer.tolerance = 3.0
+        RunLoop.main.add(timer, forMode: .common)
+        autoRefreshTimer = timer
+    }
+
+    private func onAutoRefreshTick() {
+        guard autoRefreshEnabled, !isSwitching, !refreshing else { return }
+        refreshQuotas(force: true, queryAll: false, activeOnly: true)
+    }
+
+    @objc private func onSystemWillSleep() {
+        stopAutoRefreshTimer()
+    }
+
+    @objc private func onSystemDidWake() {
+        guard autoRefreshEnabled else { return }
+        scheduleAutoRefreshTimer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self = self, self.autoRefreshEnabled, !self.isSwitching, !self.refreshing else { return }
+            self.refreshQuotas(force: true, queryAll: false, activeOnly: true)
         }
     }
 
@@ -684,6 +769,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         } else if popover.isShown {
             closePopover()
         } else {
+            updateAutoRefreshSetting()
             updateLowRiskSetting()
             let (snapshot, needsRefresh) = loadLocalUsage()
             render(snapshot)
@@ -707,6 +793,44 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private func updateLowRiskSetting() {
         lowRiskMode = readSettings()["low_risk_mode"] as? Bool ?? true
         lowRiskButton.state = lowRiskMode ? .on : .off
+    }
+
+    private func updateAutoRefreshSetting() {
+        let enabled = readSettings()["auto_refresh"] as? Bool ?? true
+        autoRefreshEnabled = enabled
+        autoRefreshButton.state = enabled ? .on : .off
+        if enabled {
+            if autoRefreshTimer == nil {
+                scheduleAutoRefreshTimer()
+            }
+        } else {
+            stopAutoRefreshTimer()
+        }
+    }
+
+    @objc private func onAutoRefreshChanged() {
+        let enabled = autoRefreshButton.state == .on
+        var settings = readSettings()
+        settings["auto_refresh"] = enabled
+        do {
+            try FileManager.default.createDirectory(at: accountsDirectory, withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: settings)
+            try data.write(to: settingsURL, options: .atomic)
+        } catch {
+            updateAutoRefreshSetting()
+            NSSound.beep()
+            return
+        }
+
+        autoRefreshEnabled = enabled
+        if enabled {
+            scheduleAutoRefreshTimer()
+            if !isSwitching && !refreshing {
+                refreshQuotas(force: true, queryAll: false, activeOnly: true)
+            }
+        } else {
+            stopAutoRefreshTimer()
+        }
     }
 
     @objc private func onLowRiskChanged() {
@@ -780,7 +904,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private func render(_ snapshot: UsageSnapshot) {
         if let button = statusItem.button {
             button.image = makeMenuBarIcon(remainingPct: activeRemainingPct(from: snapshot))
-            button.toolTip = snapshot.activeKey.map { "Antigravity 账号切换器 [\($0)]" } ?? "Antigravity 账号切换器"
+            button.toolTip = statusToolTip(from: snapshot)
         }
 
         let listHeight = CGFloat(max(1, snapshot.accounts.count)) * rowHeight
@@ -814,13 +938,14 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
             list.addSubview(message)
         }
 
+        let hadRows = rowsView != nil
         rowsView?.removeFromSuperview()
         rowsView = scrollView
         content.view.addSubview(scrollView)
         let size = NSSize(width: width, height: height + 94)
         content.view.setFrameSize(size)
         popover.contentSize = size
-        if popover.isShown {
+        if popover.isShown && !hadRows {
             scrollView.alphaValue = 0
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.16
@@ -853,20 +978,28 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         return task.terminationStatus == 0 ? data : nil
     }
 
-    private func refreshQuotas(force: Bool, queryAll: Bool = false) {
+    private func refreshQuotas(force: Bool, queryAll: Bool = false, activeOnly: Bool = false) {
         guard !refreshing else {
             let prev = pendingRefresh
-            pendingRefresh = (force || (prev?.force ?? false), queryAll || (prev?.queryAll ?? false))
+            let nextForce = force || (prev?.force ?? false)
+            let nextAll = queryAll || (prev?.queryAll ?? false)
+            let nextActiveOnly = !nextAll && activeOnly && (prev?.activeOnly ?? true)
+            pendingRefresh = (nextForce, nextAll, nextActiveOnly)
             return
         }
         refreshing = true
         refreshButton.title = "刷新中..."
         refreshButton.isEnabled = false
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        let qos: DispatchQoS.QoSClass = (activeOnly && !popover.isShown) ? .utility : .userInitiated
+        DispatchQueue.global(qos: qos).async {
             var args = ["--usage-json"]
             if force { args.append("--force") }
-            if queryAll { args.append("--all") }
+            if queryAll {
+                args.append("--all")
+            } else if activeOnly {
+                args.append("--active-only")
+            }
             let result = self.runProcess(args, captureOutput: true).flatMap {
                 try? JSONDecoder().decode(UsageSnapshot.self, from: $0)
             }
@@ -874,7 +1007,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
                 self.refreshing = false
                 if let pending = self.pendingRefresh {
                     self.pendingRefresh = nil
-                    self.refreshQuotas(force: pending.force, queryAll: pending.queryAll)
+                    self.refreshQuotas(force: pending.force, queryAll: pending.queryAll, activeOnly: pending.activeOnly)
                     return
                 }
                 self.refreshButton.title = "🔄 刷新"
@@ -917,6 +1050,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     }
 
     @objc private func onRefresh() {
+        updateAutoRefreshSetting()
         updateLowRiskSetting()
         let (snapshot, _) = loadLocalUsage()
         render(snapshot)
@@ -937,7 +1071,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
                     let (snapshot, _) = self.loadLocalUsage()
                     self.render(snapshot)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
-                        self.refreshQuotas(force: true)
+                        self.refreshQuotas(force: true, queryAll: false, activeOnly: true)
                     }
                 }
             }
@@ -964,6 +1098,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     }
 
     @objc private func onQuit() {
+        stopAutoRefreshTimer()
         NSApp.terminate(nil)
     }
 }

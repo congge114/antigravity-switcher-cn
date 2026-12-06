@@ -1101,6 +1101,8 @@ def load_settings():
         settings = {}
     if not isinstance(settings.get('low_risk_mode'), bool):
         settings['low_risk_mode'] = True
+    if not isinstance(settings.get('auto_refresh'), bool):
+        settings['auto_refresh'] = True
     return settings
 
 def write_account_json(filename, data):
@@ -1397,12 +1399,13 @@ def snapshot_active_account(allow_cli=True, max_age_secs=180, http_timeout=1.5):
     except (OSError, RuntimeError, ValueError):
         pass
 
-def print_usage_json(force_refresh=False, query_all=False):
+def print_usage_json(force_refresh=False, query_all=False, active_only=False):
     low_risk = load_settings().get('low_risk_mode', True)
+    effective_low_risk = False if query_all else (True if active_only else None)
     with redirect_stdout(sys.stderr):
         all_data, active_key = collect_all_accounts_usage(
             force_refresh=force_refresh,
-            low_risk=False if query_all else None,
+            low_risk=effective_low_risk,
         )
 
     accounts = []
@@ -2276,8 +2279,11 @@ if __name__ == '__main__':
     parser.add_argument('--usage-json', action='store_true', help="Print saved account quotas as JSON")
     parser.add_argument('--set-low-risk', choices=('on', 'off', 'true', 'false'),
                         help="Set low-risk mode for quota queries")
+    parser.add_argument('--set-auto-refresh', choices=('on', 'off', 'true', 'false'),
+                        help="Set 1-minute automatic active-account refresh")
     parser.add_argument('--force', action='store_true', help="Bypass local cache when fetching usage")
     parser.add_argument('--all', action='store_true', help="Query all saved accounts even when low-risk mode is enabled")
+    parser.add_argument('--active-only', action='store_true', help="Query only the currently active account")
     parser.add_argument('--list', action='store_true', help="List saved accounts")
     parser.add_argument('--switch', type=str, help="Switch to specific account")
     parser.add_argument('--save', nargs='?', const='', help="Save current account with optional name")
@@ -2288,12 +2294,15 @@ if __name__ == '__main__':
     parser.add_argument('--get-token', action='store_true', help="Print currently active token to stdout")
     args = parser.parse_args()
 
-    if args.set_low_risk is not None:
+    if args.set_low_risk is not None or args.set_auto_refresh is not None:
         settings = load_settings()
-        settings['low_risk_mode'] = args.set_low_risk in ('on', 'true')
+        if args.set_low_risk is not None:
+            settings['low_risk_mode'] = args.set_low_risk in ('on', 'true')
+        if args.set_auto_refresh is not None:
+            settings['auto_refresh'] = args.set_auto_refresh in ('on', 'true')
         save_settings(settings)
     elif args.usage_json:
-        print_usage_json(force_refresh=args.force, query_all=args.all)
+        print_usage_json(force_refresh=args.force, query_all=args.all, active_only=args.active_only)
     elif args.get_token:
         curr = get_current_keychain_token()
         if curr:

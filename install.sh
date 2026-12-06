@@ -75,7 +75,7 @@ if [ "$OS" = "Darwin" ]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>1.0.2</string>
     <key>LSUIElement</key>
     <true/>
 </dict>

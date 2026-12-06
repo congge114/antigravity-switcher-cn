@@ -13,10 +13,18 @@ import base64
 import subprocess
 import urllib.request
 import urllib.parse
+import ssl
 import time
 import argparse
 import platform
 import shutil
+import hashlib
+import math
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+
+_SSL_CTX = ssl.create_default_context(cafile='/etc/ssl/cert.pem') if os.path.exists('/etc/ssl/cert.pem') else ssl.create_default_context()
 
 ACCOUNTS_DIR = os.path.expanduser('~/.gemini/accounts')
 MANIFEST_PATH = os.path.join(ACCOUNTS_DIR, 'manifest.json')
@@ -75,7 +83,7 @@ def osascript(script):
     code, out, err = run_cmd(['osascript', '-e', script])
     return out
 
-def notify(msg, title="Antigravity Switcher", sound=True):
+def notify(msg, title="Antigravity 账号切换器", sound=True):
     """Display a native desktop banner notification."""
     if sound:
         play_sound("Hero")
@@ -180,14 +188,14 @@ def ui_confirm(title, prompt, buttons, default_idx=1, icon="note"):
         return ""
     return buttons[default_idx - 1]
 
-def ui_choose_from_list(prompt, items, title="Antigravity Account Switcher"):
+def ui_choose_from_list(prompt, items, title="Antigravity 账号切换器"):
     """Display interactive picker list (GUI or terminal)."""
     if IS_MACOS:
         items_applescript = '{' + ', '.join([f'"{it}"' for it in items]) + '}'
         as_script = f'''
         tell application "System Events"
             activate
-            set chosen to choose from list {items_applescript} with prompt "{prompt}" default items {{"{items[0]}"}} OK button name "Select" cancel button name "Cancel"
+            set chosen to choose from list {items_applescript} with prompt "{prompt}" default items {{"{items[0]}"}} OK button name "选择" cancel button name "取消"
         end tell
         if chosen is false then
             return ""
@@ -244,9 +252,9 @@ def ui_choose_from_list(prompt, items, title="Antigravity Account Switcher"):
 def show_about():
     """Display Creator and GitHub info dialog."""
     play_sound("Glass")
-    msg = f"🚀 Antigravity Account Switcher\n\n👨‍💻 Creator: {AUTHOR_NAME}\n🌐 GitHub: {GITHUB_REPO_URL}\n\nIf you love this tool, please consider giving it a ⭐ Star on GitHub!"
-    res = ui_confirm("About Antigravity Switcher", msg, buttons=["Close", "⭐ Open GitHub & Star"], default_idx=2)
-    if "Open GitHub" in res:
+    msg = f"🚀 Antigravity 账号切换器\n\n👨‍💻 作者：{AUTHOR_NAME}\n🌐 GitHub：{GITHUB_REPO_URL}\n\n如果觉得好用，欢迎去 GitHub 点个 ⭐ Star！"
+    res = ui_confirm("关于 Antigravity 账号切换器", msg, buttons=["关闭", "⭐ 打开 GitHub"], default_idx=2)
+    if "GitHub" in res:
         open_github()
 
 def format_countdown(iso_str):
@@ -256,32 +264,151 @@ def format_countdown(iso_str):
     try:
         import datetime
         dt = datetime.datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+        if dt.year <= 1971:
+            return "N/A", "N/A", 0, ""
         now = datetime.datetime.now(datetime.timezone.utc)
         diff = dt - now
-        secs = int(diff.total_seconds())
-        local_time_str = dt.astimezone().strftime('%a %I:%M %p')
+        secs = math.ceil(diff.total_seconds())
+        local_time_str = dt.astimezone().strftime('%m-%d %H:%M')
         if secs <= 0:
-            return "Ready to reset", local_time_str, 0, iso_str
+            return "即将重置", local_time_str, 0, iso_str
         d = secs // 86400
         h = (secs % 86400) // 3600
         m = (secs % 3600) // 60
         parts = []
         if d > 0:
-            parts.append(f"{d}d")
+            parts.append(f"{d}天")
         if h > 0:
-            parts.append(f"{h}h")
+            parts.append(f"{h}小时")
         if m > 0 and d == 0:
-            parts.append(f"{m}m")
+            parts.append(f"{m}分")
         if not parts:
-            parts.append("1m")
-        return " ".join(parts), local_time_str, secs, iso_str
+            parts.append("1分")
+        return "".join(parts), local_time_str, secs, iso_str
     except Exception:
         return "N/A", "N/A", 0, ""
 
-def fetch_antigravity_usage(token_str, known_email=None):
+QUOTA_WINDOWS = {
+    'gemini_5h': 'Gemini 5h',
+    'gemini_weekly': 'Gemini Weekly',
+    'claude_5h': 'Claude & GPT 5h',
+    'claude_weekly': 'Claude & GPT Weekly',
+}
+
+def quota_data(name, fraction, reset_time):
+    countdown, local_reset, secs, iso_dt = format_countdown(reset_time)
+    remaining = round(fraction * 100)
+    return {
+        'name': name,
+        'used_pct': 100 - remaining,
+        'remaining_pct': remaining,
+        'resets_in': countdown,
+        'reset_time': local_reset,
+        'reset_secs': secs,
+        'reset_iso': iso_dt,
+    }
+
+def grouped_quota_candidates(groups, *, id_key, fraction_key, reset_key):
+    candidates = {}
+    for group in groups:
+        name = (group.get('name') or '').lower()
+        for bucket in group.get('buckets', []):
+            bucket_id = (bucket.get(id_key) or '').lower()
+            if 'gemini' in bucket_id:
+                family = 'gemini'
+            elif '3p' in bucket_id:
+                family = 'claude'
+            elif 'gemini' in name:
+                family = 'gemini'
+            elif 'claude' in name or 'gpt' in name:
+                family = 'claude'
+            else:
+                continue
+            window = 'weekly' if 'weekly' in bucket_id else bucket.get('window')
+            period = f'{family}_{window}'
+            fraction = bucket.get(fraction_key)
+            if period in QUOTA_WINDOWS and type(fraction) in (int, float) and 0 <= fraction <= 1:
+                candidates.setdefault(period, []).append((fraction, bucket.get(reset_key)))
+    return candidates
+
+def tightest_quota(candidates, name):
+    fraction, reset_time = min(candidates, key=lambda quota: (quota[0], not quota[1]))
+    return quota_data(name, fraction, reset_time)
+
+def set_compatibility_quotas(usage):
+    if 'gemini_5h' in usage:
+        usage['daily'] = usage['session'] = usage['gemini_5h']
+    weekly = [usage[key] for key in ('gemini_weekly', 'claude_weekly') if usage.get(key)]
+    if weekly:
+        usage['weekly'] = min(weekly, key=lambda quota: (quota['remaining_pct'], not quota.get('reset_iso')))
+
+def find_agy_bin():
+    found = shutil.which('agy')
+    if found:
+        return found
+    for location in ('~/.local/bin/agy', '~/.gemini/bin/agy', '/opt/homebrew/bin/agy', '/usr/local/bin/agy'):
+        path = os.path.expanduser(location)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+def fetch_active_usage_via_cli(known_email=None):
+    agy_bin = find_agy_bin()
+    if not agy_bin:
+        return None
+    try:
+        result = subprocess.run(
+            [agy_bin, '-p', '/usage', '--output-format', 'json', '--log-file', '/tmp/agy_usage_probe.log'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True,
+        )
+        data = json.loads(result.stdout)['command']['data']
+        candidates = grouped_quota_candidates(
+            data['groups'], id_key='id', fraction_key='remaining_fraction', reset_key='reset_time',
+        )
+        if not QUOTA_WINDOWS.keys() <= candidates.keys():
+            return None
+        usage = {key: tightest_quota(candidates[key], name) for key, name in QUOTA_WINDOWS.items()}
+        usage.update(email=known_email or data.get('email') or 'Unknown', tier='Antigravity Free',
+                     pools=list(usage.values()))
+        set_compatibility_quotas(usage)
+        return usage
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+def fetch_antigravity_usage(token_str, known_email=None, *, deadline=None):
     """Fetch live Antigravity quota and model limits for an account token."""
     if not token_str or not token_str.startswith('go-keyring-base64:'):
         return None
+
+    def request_json(request, timeout=8.0):
+        attempts = 4 if deadline is None else 1
+        for attempt in range(attempts):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                timeout = min(timeout, remaining)
+            try:
+                with urllib.request.urlopen(request, timeout=timeout, context=_SSL_CTX) as response:
+                    return json.loads(response.read().decode('utf-8'))
+            except (urllib.error.HTTPError, ssl.SSLCertVerificationError):
+                raise
+            except (urllib.error.URLError, OSError) as error:
+                if attempt == attempts - 1 or isinstance(getattr(error, 'reason', None), ssl.SSLCertVerificationError):
+                    raise
+                time.sleep(0.25 * (attempt + 1))
+
+    def fetch_quota(method):
+        return request_json(urllib.request.Request(
+            f'https://daily-cloudcode-pa.googleapis.com/v1internal:{method}',
+            headers={
+                'Authorization': f'Bearer {access_token}',
+                'Content-Type': 'application/json',
+                'User-Agent': 'antigravity',
+            },
+            data=b'{}',
+        ))
+
     try:
         import urllib.parse
         raw_b64 = token_str.split('go-keyring-base64:', 1)[1]
@@ -291,41 +418,28 @@ def fetch_antigravity_usage(token_str, known_email=None):
         rf = t_obj.get('refresh_token')
 
         # Attempt query, refresh token automatically if expired
-        models_data = None
         for attempt in range(2):
             try:
-                req_models = urllib.request.Request(
-                    'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
-                    headers={
-                        'Authorization': f'Bearer {access_token}',
-                        'Content-Type': 'application/json',
-                        'User-Agent': 'antigravity'
-                    },
-                    data=b'{}'
-                )
-                with urllib.request.urlopen(req_models, timeout=3.5) as resp:
-                    models_data = json.loads(resp.read().decode('utf-8'))
+                models_data = fetch_quota('fetchAvailableModels')
                 break
-            except Exception:
-                if attempt == 0 and rf:
-                    try:
-                        params = urllib.parse.urlencode({
-                            'client_id': OAUTH_CLIENT_ID,
-                            'client_secret': OAUTH_CLIENT_SECRET,
-                            'grant_type': 'refresh_token',
-                            'refresh_token': rf
-                        }).encode('utf-8')
-                        req_rf = urllib.request.Request('https://oauth2.googleapis.com/token', data=params)
-                        with urllib.request.urlopen(req_rf, timeout=3.5) as r:
-                            tok_d = json.loads(r.read().decode('utf-8'))
-                            access_token = tok_d.get('access_token')
-                    except Exception:
-                        pass
-                else:
+            except urllib.error.HTTPError as error:
+                if attempt != 0 or not rf or error.code not in (401, 403):
+                    return None
+                params = urllib.parse.urlencode({
+                    'client_id': OAUTH_CLIENT_ID,
+                    'client_secret': OAUTH_CLIENT_SECRET,
+                    'grant_type': 'refresh_token',
+                    'refresh_token': rf
+                }).encode('utf-8')
+                req_rf = urllib.request.Request('https://oauth2.googleapis.com/token', data=params)
+                access_token = request_json(req_rf).get('access_token')
+                if not access_token:
                     return None
 
-        if not models_data:
-            return None
+        try:
+            quota_summary = fetch_quota('retrieveUserQuotaSummary')
+        except (OSError, ValueError):
+            quota_summary = {}
 
         tier_name = "Antigravity Free"
 
@@ -337,8 +451,7 @@ def fetch_antigravity_usage(token_str, known_email=None):
                     'https://www.googleapis.com/oauth2/v3/userinfo',
                     headers={'Authorization': f'Bearer {access_token}'}
                 )
-                with urllib.request.urlopen(req_u, timeout=2.0) as r:
-                    email = json.loads(r.read().decode('utf-8')).get('email')
+                email = request_json(req_u, timeout=5.0).get('email')
             except Exception:
                 pass
 
@@ -368,12 +481,10 @@ def fetch_antigravity_usage(token_str, known_email=None):
 
             if cat not in pools_map:
                 pools_map[cat] = {'rem': rem, 'reset_time': reset_time, 'models': []}
-            else:
-                # Keep the lowest remaining fraction to reflect actual active rate limit
-                if rem < pools_map[cat]['rem']:
-                    pools_map[cat]['rem'] = rem
-                    if reset_time:
-                        pools_map[cat]['reset_time'] = reset_time
+            elif rem < pools_map[cat]['rem'] or (
+                rem == pools_map[cat]['rem'] and reset_time and not pools_map[cat]['reset_time']
+            ):
+                pools_map[cat].update(rem=rem, reset_time=reset_time)
             if disp not in pools_map[cat]['models']:
                 pools_map[cat]['models'].append(disp)
 
@@ -386,31 +497,43 @@ def fetch_antigravity_usage(token_str, known_email=None):
         for cat in ordered_cats:
             if cat in pools_map:
                 p = pools_map[cat]
-                rem_val = p['rem']
-                used_pct = round((1.0 - rem_val) * 100, 1)
-                rem_pct = round(rem_val * 100, 1)
-                countdown, local_reset, secs, iso_dt = format_countdown(p['reset_time'])
-                pools.append({
-                    'name': cat,
-                    'used_pct': used_pct,
-                    'remaining_pct': rem_pct,
-                    'resets_in': countdown,
-                    'reset_time': local_reset,
-                    'reset_secs': secs,
-                    'reset_iso': iso_dt,
-                    'models': p['models']
-                })
+                pool = quota_data(cat, p['rem'], p['reset_time'])
+                pool['models'] = p['models']
+                pools.append(pool)
 
-        daily = next((p for p in pools if 'Gemini' in p['name']), None)
-        weekly = next((p for p in pools if 'Claude' in p['name']), None) or next((p for p in pools if 'GPT' in p['name']), None)
-        if not daily and pools:
-            daily = pools[0]
-        if not daily:
-            daily = {'name': 'Daily Limit (Gemini)', 'used_pct': 0.0, 'remaining_pct': 100.0, 'resets_in': 'N/A', 'reset_time': 'N/A', 'reset_secs': 0, 'reset_iso': ''}
-        if not weekly:
-            weekly = {'name': 'Weekly Limit (Claude & GPT)', 'used_pct': 0.0, 'remaining_pct': 100.0, 'resets_in': 'N/A', 'reset_time': 'N/A', 'reset_secs': 0, 'reset_iso': ''}
+        daily_candidates = []
+        weekly_candidates = []
+        groups = quota_summary.get('groups', [])
+        for group in groups:
+            for bucket in group.get('buckets', []):
+                fraction = bucket.get('remainingFraction')
+                if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                    continue
+                candidate = (fraction, bucket.get('resetTime'))
+                window = bucket.get('window')
+                if window == 'weekly' or 'weekly' in (bucket.get('bucketId') or '').lower():
+                    weekly_candidates.append(candidate)
+                elif window == '5h':
+                    daily_candidates.append(candidate)
+        daily_candidates.extend((pool['rem'], pool['reset_time']) for pool in pools_map.values())
 
-        return {
+        candidates = grouped_quota_candidates(
+            groups, id_key='bucketId', fraction_key='remainingFraction', reset_key='resetTime',
+        )
+        for period, categories in (
+            ('gemini_5h', ('Gemini (Pro & Flash)',)),
+            ('claude_5h', ('Claude 4.6 (Sonnet & Opus)', 'GPT-OSS 120B')),
+        ):
+            if period not in candidates:
+                model_pools = [pools_map[cat] for cat in categories if cat in pools_map]
+                if model_pools:
+                    candidates[period] = [(pool['rem'], pool['reset_time']) for pool in model_pools]
+
+        daily = (tightest_quota(daily_candidates, '5h Limit') if daily_candidates
+                 else quota_data('Daily Limit (Gemini)', 1.0, None))
+        weekly = (tightest_quota(weekly_candidates, 'Weekly Limit') if weekly_candidates
+                  else quota_data('Weekly Limit (Claude & GPT)', 1.0, None))
+        usage = {
             'email': email or 'Unknown',
             'tier': tier_name,
             'session': daily,
@@ -418,6 +541,10 @@ def fetch_antigravity_usage(token_str, known_email=None):
             'weekly': weekly,
             'pools': pools
         }
+        usage.update({key: tightest_quota(candidates[key], name)
+                      for key, name in QUOTA_WINDOWS.items() if key in candidates})
+        set_compatibility_quotas(usage)
+        return usage
     except Exception as e:
         return None
 
@@ -448,6 +575,7 @@ def print_claude_cli_usage(usage):
     w_rem = weekly.get('remaining_pct', 100.0)
     w_count = weekly.get('resets_in', 'N/A')
     w_time = weekly.get('reset_time', 'N/A')
+    has_weekly_quota = bool(weekly) and weekly.get('name') != 'Weekly Limit (Claude & GPT)'
 
     # Color codes (Antigravity Signature Cyan & Indigo)
     CYAN = "\033[38;2;56;189;248m"    # Antigravity Cyan #38BDF8
@@ -474,11 +602,14 @@ def print_claude_cli_usage(usage):
     print(f"{CYAN}{BOLD}│{RESET}  {DIM}⏱  {d_reset_str:<54}{RESET} {CYAN}{BOLD}│{RESET}")
     print(f"{CYAN}{BOLD}│{RESET}  [{d_col}{d_bar}{RESET}]  {BOLD}{d_used}%{RESET}                                {CYAN}{BOLD}│{RESET}")
     print(f"{CYAN}{BOLD}├─────────────────────────────────────────────────────────────┤{RESET}")
-    print(f"{CYAN}{BOLD}│{RESET}  🔮 {BOLD}Weekly Limit (Claude 4.6 & GPT-OSS){RESET}                    {CYAN}{BOLD}│{RESET}")
-    print(f"{CYAN}{BOLD}│{RESET}  {w_col}{w_used}% used{RESET} {DIM}({w_rem}% remaining){RESET}                             {CYAN}{BOLD}│{RESET}")
-    w_reset_str = f"Resets in {w_count} (at {w_time})" if w_count != 'N/A' else "No active limit window"
-    print(f"{CYAN}{BOLD}│{RESET}  {DIM}⏱  {w_reset_str:<54}{RESET} {CYAN}{BOLD}│{RESET}")
-    print(f"{CYAN}{BOLD}│{RESET}  [{w_col}{w_bar}{RESET}]  {BOLD}{w_used}%{RESET}                                {CYAN}{BOLD}│{RESET}")
+    print(f"{CYAN}{BOLD}│{RESET}  🔮 {BOLD}Weekly Limit{RESET}                                          {CYAN}{BOLD}│{RESET}")
+    if has_weekly_quota:
+        print(f"{CYAN}{BOLD}│{RESET}  {w_col}{w_used}% used{RESET} {DIM}({w_rem}% remaining){RESET}                             {CYAN}{BOLD}│{RESET}")
+        w_reset_str = f"Resets in {w_count} (at {w_time})" if w_count != 'N/A' else "No active limit window"
+        print(f"{CYAN}{BOLD}│{RESET}  {DIM}⏱  {w_reset_str:<54}{RESET} {CYAN}{BOLD}│{RESET}")
+        print(f"{CYAN}{BOLD}│{RESET}  [{w_col}{w_bar}{RESET}]  {BOLD}{w_used}%{RESET}                                {CYAN}{BOLD}│{RESET}")
+    else:
+        print(f"{CYAN}{BOLD}│{RESET}  {DIM}{'Weekly quota unavailable':<59}{RESET}{CYAN}{BOLD}│{RESET}")
     print(f"{CYAN}{BOLD}├─────────────────────────────────────────────────────────────┤{RESET}")
     print(f"{CYAN}{BOLD}│{RESET}  {BOLD}Model Quotas Breakdown{RESET}                                     {CYAN}{BOLD}│{RESET}")
 
@@ -504,11 +635,11 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
     json_data = json.dumps(all_accounts_data)
     
     html_content = f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Antigravity Usage</title>
+  <title>Antigravity 额度监控</title>
   <style>
     * {{
       box-sizing: border-box;
@@ -759,12 +890,12 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
         <svg class="claude-icon" viewBox="0 0 24 24" fill="currentColor">
           <path d="M12 2L14.2 8.4L20.6 6.2L16.4 12L20.6 17.8L14.2 15.6L12 22L9.8 15.6L3.4 17.8L7.6 12L3.4 6.2L9.8 8.4L12 2Z"/>
         </svg>
-        <h1>Usage</h1>
+        <h1>额度使用情况</h1>
       </div>
-      <div class="subtitle">Track your usage limits and reset times.</div>
+      <div class="subtitle">实时查看各账号的限额使用率与重置倒计时</div>
       <div class="account-badge">
         <div class="dot"></div>
-        <span id="activeEmail">Loading...</span>
+        <span id="activeEmail">加载中...</span>
         <span class="tier-tag" id="tierTag">Pro</span>
       </div>
     </div>
@@ -777,48 +908,48 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
   <!-- Daily Session Card -->
   <div class="card">
     <div class="card-header">
-      <div class="card-title">⚡️ Daily Limit (Gemini 2.5 & 3.x)</div>
-      <div class="stat-reset" id="dailyCountdown">⏱ Resets in --</div>
+      <div class="card-title">⚡️ 5小时 / 日限额 (Gemini 2.5 & 3.x)</div>
+      <div class="stat-reset" id="dailyCountdown">⏱ 距离重置 --</div>
     </div>
     
     <div class="stat-main">
       <div class="stat-pct" id="dailyUsedPct">0%</div>
-      <div class="stat-rem" id="dailyRemPct">used</div>
+      <div class="stat-rem" id="dailyRemPct">已用</div>
     </div>
 
     <div class="progress-bar">
       <div class="progress-fill" id="dailyProgressBar" style="width: 0%;"></div>
     </div>
 
-    <div class="stat-reset" id="dailyDetail">Resets at --</div>
+    <div class="stat-reset" id="dailyDetail">重置时间 --</div>
   </div>
 
   <!-- Weekly Session Card -->
   <div class="card">
     <div class="card-header">
-      <div class="card-title">🔮 Weekly Limit (Claude 4.6 & GPT-OSS)</div>
-      <div class="stat-reset" id="weeklyCountdown">⏱ Resets in --</div>
+      <div class="card-title">🔮 周限额</div>
+      <div class="stat-reset" id="weeklyCountdown">⏱ 距离重置 --</div>
     </div>
     
     <div class="stat-main">
       <div class="stat-pct" id="weeklyUsedPct">0%</div>
-      <div class="stat-rem" id="weeklyRemPct">used</div>
+      <div class="stat-rem" id="weeklyRemPct">已用</div>
     </div>
 
     <div class="progress-bar">
       <div class="progress-fill" id="weeklyProgressBar" style="width: 0%;"></div>
     </div>
 
-    <div class="stat-reset" id="weeklyDetail">Resets at --</div>
+    <div class="stat-reset" id="weeklyDetail">重置时间 --</div>
   </div>
 
   <!-- Model Quotas Section -->
-  <div class="section-title">Model Quotas Breakdown</div>
+  <div class="section-title">各模型额度明细</div>
   <div id="poolsContainer" style="display:flex; flex-direction:column; gap:10px;"></div>
 
   <div class="footer">
-    <div class="author-note">Antigravity Switcher by Rick Sanchez</div>
-    <button class="btn btn-primary" onclick="location.reload()">🔄 Refresh</button>
+    <div class="author-note">Antigravity 账号切换器</div>
+    <button id="refreshBtn" class="btn btn-primary" onclick="refreshUsage()">🔄 刷新</button>
   </div>
 </div>
 
@@ -836,26 +967,26 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
     // Daily
     const daily = data.daily || data.session || {{}};
     const dUsed = daily.used_pct || 0;
-    const dRem = daily.remaining_pct || 100;
-    document.getElementById("dailyUsedPct").innerText = dUsed + "% used";
-    document.getElementById("dailyRemPct").innerText = "(" + dRem + "% remaining)";
+    const dRem = daily.remaining_pct ?? 100;
+    document.getElementById("dailyUsedPct").innerText = dUsed + "% 已用";
+    document.getElementById("dailyRemPct").innerText = "（剩余 " + dRem + "%）";
     const dFill = document.getElementById("dailyProgressBar");
     dFill.style.width = Math.min(100, Math.max(0, dUsed)) + "%";
     dFill.style.background = dUsed > 85 ? "#E05252" : (dUsed > 60 ? "var(--yellow)" : "var(--accent)");
-    document.getElementById("dailyCountdown").innerText = daily.resets_in !== "N/A" ? ("⏱ Resets in " + daily.resets_in) : "⏱ No active limit";
-    document.getElementById("dailyDetail").innerText = daily.reset_time !== "N/A" ? ("Window refreshes at " + daily.reset_time) : "Full capacity available";
+    document.getElementById("dailyCountdown").innerText = daily.resets_in === "已重置" ? "⏱ 已重置" : daily.resets_in !== "N/A" ? ("⏱ 距离重置 " + daily.resets_in) : "⏱ 暂无活跃限额";
+    document.getElementById("dailyDetail").innerText = daily.reset_time !== "N/A" ? ("窗口重置时间：" + daily.reset_time) : "当前额度充足";
 
     // Weekly
     const weekly = data.weekly || {{}};
     const wUsed = weekly.used_pct || 0;
-    const wRem = weekly.remaining_pct || 100;
-    document.getElementById("weeklyUsedPct").innerText = wUsed + "% used";
-    document.getElementById("weeklyRemPct").innerText = "(" + wRem + "% remaining)";
+    const hasWeeklyQuota = weekly.remaining_pct != null && weekly.name !== "Weekly Limit (Claude & GPT)";
+    document.getElementById("weeklyUsedPct").innerText = hasWeeklyQuota ? wUsed + "% 已用" : "--";
+    document.getElementById("weeklyRemPct").innerText = hasWeeklyQuota ? "（剩余 " + weekly.remaining_pct + "%）" : "";
     const wFill = document.getElementById("weeklyProgressBar");
     wFill.style.width = Math.min(100, Math.max(0, wUsed)) + "%";
     wFill.style.background = wUsed > 85 ? "#E05252" : (wUsed > 60 ? "var(--yellow)" : "var(--accent)");
-    document.getElementById("weeklyCountdown").innerText = weekly.resets_in !== "N/A" ? ("⏱ Resets in " + weekly.resets_in) : "⏱ No active limit";
-    document.getElementById("weeklyDetail").innerText = weekly.reset_time !== "N/A" ? ("Window refreshes at " + weekly.reset_time) : "Full capacity available";
+    document.getElementById("weeklyCountdown").innerText = !hasWeeklyQuota ? "周限额暂不可用" : weekly.resets_in === "已重置" ? "⏱ 已重置" : weekly.resets_in !== "N/A" ? ("⏱ 距离重置 " + weekly.resets_in) : "⏱ 暂无活跃限额";
+    document.getElementById("weeklyDetail").innerText = hasWeeklyQuota && weekly.reset_time !== "N/A" ? ("窗口重置时间：" + weekly.reset_time) : "";
 
     // Pools
     const poolsContainer = document.getElementById("poolsContainer");
@@ -866,12 +997,12 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
       
       const pUsed = p.used_pct || 0;
       const pColor = pUsed > 85 ? "#E05252" : (pUsed > 60 ? "var(--yellow)" : "var(--accent)");
-      const pReset = (p.resets_in && p.resets_in !== "N/A") ? ("Resets in " + p.resets_in + (p.reset_time && p.reset_time !== "N/A" ? " (" + p.reset_time + ")" : "")) : "Ready to use";
+      const pReset = (p.resets_in && p.resets_in !== "N/A") ? ("距离重置 " + p.resets_in + (p.reset_time && p.reset_time !== "N/A" ? "（" + p.reset_time + "）" : "")) : "随时可用";
 
       poolDiv.innerHTML = `
         <div class="pool-header">
           <div class="pool-name">${{p.name}}</div>
-          <div class="pool-pct" style="color:${{pColor}};">${{pUsed}}% used</div>
+          <div class="pool-pct" style="color:${{pColor}};">${{pUsed}}% 已用</div>
         </div>
         <div class="progress-bar">
           <div class="progress-fill" style="width: ${{pUsed}}%; background: ${{pColor}};"></div>
@@ -901,6 +1032,16 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
     updateDisplay(sel.value);
   }}
 
+  function refreshUsage() {{
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.refresh) {{
+      const btn = document.getElementById("refreshBtn");
+      if (btn) {{ btn.innerText = "⏳ 刷新中..."; btn.disabled = true; }}
+      window.webkit.messageHandlers.refresh.postMessage("refresh");
+    }} else {{
+      location.reload();
+    }}
+  }}
+
   updateDisplay(activeKey);
 
   // Real-time ticking countdown for both daily and weekly
@@ -921,11 +1062,11 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
         const m = Math.floor((diff % 3600) / 60);
         const s = diff % 60;
         let str = "";
-        if (d > 0) str += d + "d ";
-        if (h > 0 || d > 0) str += h + "h ";
-        str += m + "m " + s + "s";
+        if (d > 0) str += d + "天 ";
+        if (h > 0 || d > 0) str += h + "小时 ";
+        str += m + "分 " + s + "秒";
         const el = document.getElementById(elemId);
-        if (el) el.innerText = "⏱ Resets in " + str;
+        if (el) el.innerText = "⏱ 距离重置 " + str;
       }}
     }}
 
@@ -941,66 +1082,363 @@ def generate_claude_html_dashboard(all_accounts_data, active_key):
         f.write(html_content)
     return USAGE_DASHBOARD_PATH
 
-def open_claude_usage_window(target_key=None, force_refresh=False):
-    """Fetch usage and open the Claude-style HTML desktop window fast."""
+def load_settings():
+    try:
+        with open(os.path.join(ACCOUNTS_DIR, 'settings.json'), encoding='utf-8') as f:
+            settings = json.load(f)
+    except (OSError, ValueError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    if not isinstance(settings.get('low_risk_mode'), bool):
+        settings['low_risk_mode'] = True
+    return settings
+
+def write_account_json(filename, data):
+    """Atomically replace a JSON file in the accounts directory."""
+    os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=ACCOUNTS_DIR, delete=False) as f:
+            temp_path = f.name
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(temp_path, os.path.join(ACCOUNTS_DIR, filename))
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            os.unlink(temp_path)
+
+def save_settings(settings):
+    write_account_json('settings.json', settings)
+
+def parse_token_identity(token_str):
+    """Extract local refresh_token and id_token_email from a go-keyring token without network calls."""
+    if not token_str or not token_str.startswith('go-keyring-base64:'):
+        return None, None
+    try:
+        raw_b64 = token_str.split('go-keyring-base64:', 1)[1]
+        data = json.loads(base64.b64decode(raw_b64).decode('utf-8'))
+        rf = (data.get('token') or {}).get('refresh_token') or None
+        email = (data.get('id_token_email') or '').strip().lower() or None
+        return rf, email
+    except Exception:
+        return None, None
+
+def tokens_same_account(curr_token, saved_token, saved_email=None):
+    if not curr_token or not saved_token:
+        return False
+    if curr_token == saved_token:
+        return True
+    curr_rf, curr_email = parse_token_identity(curr_token)
+    saved_rf, saved_tok_email = parse_token_identity(saved_token)
+    if curr_rf and saved_rf and curr_rf == saved_rf:
+        return True
+    target_email = (saved_tok_email or (saved_email or '').strip().lower()) or None
+    if curr_email and target_email and curr_email == target_email:
+        return True
+    return False
+
+def recalculate_cached_usage(usage_obj):
+    usage = usage_obj.copy()
+    if not usage.get('gemini_5h') and usage_percentage(usage.get('daily'), 'Daily Limit (Gemini)') is not None:
+        q = dict(usage['daily'])
+        q['remaining_pct'] = round(q['remaining_pct'])
+        q['used_pct'] = max(0, min(100, 100 - q['remaining_pct']))
+        usage['gemini_5h'] = q
+    if not usage.get('claude_weekly') and usage_percentage(usage.get('weekly'), 'Weekly Limit (Claude & GPT)') is not None:
+        q = dict(usage['weekly'])
+        q['remaining_pct'] = round(q['remaining_pct'])
+        q['used_pct'] = max(0, min(100, 100 - q['remaining_pct']))
+        usage['claude_weekly'] = q
+    for period in ('daily', 'weekly', *QUOTA_WINDOWS):
+        quota = usage.get(period)
+        if not isinstance(quota, dict) or not quota.get('reset_iso'):
+            continue
+        countdown, local_reset, secs, valid_iso = format_countdown(quota['reset_iso'])
+        recalculated = dict(quota, resets_in=countdown, reset_secs=secs, reset_time=local_reset, reset_iso=valid_iso)
+        if valid_iso and secs <= 0:
+            recalculated.update(remaining_pct=100, used_pct=0, resets_in='已重置')
+        usage[period] = recalculated
+        if period == 'daily' and usage.get('session') == quota:
+            usage['session'] = recalculated
+    set_compatibility_quotas(usage)
+    if 'pools' in usage:
+        windows = {name: usage[key] for key, name in QUOTA_WINDOWS.items() if key in usage}
+        usage['pools'] = [windows.get(pool.get('name'), pool) for pool in usage['pools']]
+    return usage
+
+def read_usage_cache():
+    try:
+        with open(os.path.join(ACCOUNTS_DIR, 'usage_cache.json'), encoding='utf-8') as f:
+            mtime = os.fstat(f.fileno()).st_mtime
+            cache = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cache, dict):
+        return {}
+
+    accounts = cache.get('accounts')
+    if not isinstance(accounts, dict):
+        return {'accounts': {key: value for key, value in cache.items() if isinstance(value, dict)}}
+    cache['accounts'] = {key: value for key, value in accounts.items() if isinstance(value, dict)}
+    if not isinstance(cache.get('fetched_at'), dict):
+        cache['fetched_at'] = dict.fromkeys(accounts, mtime) if cache.get('quota_summary_version') in (1, 2) else {}
+    else:
+        cache['fetched_at'] = {
+            key: fetched for key, fetched in cache['fetched_at'].items()
+            if type(fetched) in (int, float) and math.isfinite(fetched)
+        }
+    if type(cache.get('active_checked_at')) not in (int, float):
+        cache['active_checked_at'] = 0
+    return cache
+
+def merge_usage_cache(active_key, unsaved_token_hash, checked_at, updates, *, wait_for_lock=True):
+    """Merge quota updates under a short-lived lock shared by CLI processes."""
+    try:
+        with open(os.path.join(ACCOUNTS_DIR, '.usage_cache.lock'), 'a+b') as lock:
+            lock.seek(0)
+            if IS_WINDOWS:
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait_for_lock else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                mode = fcntl.LOCK_EX
+                if not wait_for_lock:
+                    mode |= fcntl.LOCK_NB
+                fcntl.flock(lock.fileno(), mode)
+
+            cache = read_usage_cache()
+            accounts = cache.setdefault('accounts', {})
+            fetched_at = cache.setdefault('fetched_at', {})
+            if checked_at >= cache.get('active_checked_at', 0):
+                cache.update(active_key=active_key, active_checked_at=checked_at, active_token_hash=unsaved_token_hash)
+            for key, (usage, fetched, token_hash) in updates.items():
+                if fetched >= fetched_at.get(key, 0):
+                    if token_hash is None or token_hash == cache.get('unsaved_token_hash'):
+                        usage = preserve_gemini_weekly(usage, accounts.get(key, {}))
+                    accounts[key] = usage
+                    fetched_at[key] = fetched
+                    if token_hash is not None:
+                        cache['unsaved_token_hash'] = token_hash
+            cache['quota_summary_version'] = 2
+            write_account_json('usage_cache.json', cache)
+    except OSError:
+        pass
+
+def find_usage_accounts(manifest, curr_token, low_risk):
+    active_key = None
+    tasks = {}
+    for key, account in manifest.items():
+        token_file = account.get('token_file')
+        if not token_file:
+            continue
+        try:
+            with open(token_file) as f:
+                token = f.read().strip()
+        except (OSError, UnicodeError):
+            continue
+        if not token:
+            continue
+        if active_key is None and tokens_same_account(curr_token, token, account.get('email') or key):
+            active_key = key
+            tasks[key] = (curr_token, account.get('email') or key)
+            if low_risk:
+                break
+        elif not low_risk:
+            tasks[key] = (token, account.get('email'))
+
+    if curr_token and active_key is None:
+        _, curr_email = parse_token_identity(curr_token)
+        active_key = '当前账号'
+        tasks[active_key] = (curr_token, curr_email)
+    return active_key, tasks
+
+def usage_percentage(quota, fallback_name=None):
+    if not isinstance(quota, dict) or (fallback_name and quota.get('name') == fallback_name):
+        return None
+    pct = quota.get('remaining_pct')
+    return pct if type(pct) in (int, float) and math.isfinite(pct) else None
+
+def has_cached_quota(usage):
+    return (any(usage_percentage(usage.get(key)) is not None for key in QUOTA_WINDOWS)
+            or usage_percentage(usage.get('daily'), 'Daily Limit (Gemini)') is not None
+            or usage_percentage(usage.get('weekly'), 'Weekly Limit (Claude & GPT)') is not None)
+
+def preserve_gemini_weekly(usage, cached):
+    if usage.get('gemini_weekly'):
+        return usage
+    quota = cached.get('gemini_weekly')
+    if usage_percentage(quota) is not None:
+        countdown, reset_time, seconds, iso = format_countdown(quota.get('reset_iso'))
+        if seconds > 0:
+            usage = dict(usage, gemini_weekly=dict(quota, resets_in=countdown, reset_time=reset_time,
+                                                 reset_secs=seconds, reset_iso=iso))
+            set_compatibility_quotas(usage)
+    return usage
+
+def fresh_cached_quota(cache, key, usage):
+    fetched = cache.get('fetched_at', {}).get(key, 0)
+    return isinstance(fetched, (int, float)) and time.time() - fetched < 45 and has_cached_quota(usage)
+
+def collect_all_accounts_usage(force_refresh=False, low_risk=None):
+    """Return quota data for all saved accounts and the current account key."""
+    use_settings = low_risk is None
+    if use_settings:
+        low_risk = load_settings().get('low_risk_mode', True)
+    cache = read_usage_cache()
     manifest = load_manifest()
     curr_token = get_current_keychain_token()
-    cache_path = os.path.join(ACCOUNTS_DIR, "usage_cache.json")
-    
-    all_data = {}
-    active_key = None
+    checked_at = time.time()
+    active_key, tasks = find_usage_accounts(manifest, curr_token, low_risk)
+    unsaved_token_hash = hashlib.sha256(curr_token.encode('utf-8')).hexdigest() if active_key == '当前账号' else None
 
-    # Check cache (45s TTL)
-    if not force_refresh and os.path.exists(cache_path):
-        try:
-            mtime = os.path.getmtime(cache_path)
-            if time.time() - mtime < 45:
-                all_data = json.load(open(cache_path))
-        except Exception:
-            pass
+    emails = {key: account.get('email') or key for key, account in manifest.items()}
+    if unsaved_token_hash is not None:
+        emails[active_key] = active_key
+    cached_accounts = cache.get('accounts', {})
+    all_data = {key: cached_accounts.get(key) or {'email': email} for key, email in emails.items()}
+    if unsaved_token_hash is not None and unsaved_token_hash != cache.get('unsaved_token_hash'):
+        all_data[active_key] = {'email': active_key}
+
+    def fetch_one(item):
+        key, (token, email) = item
+        if key != active_key and use_settings and load_settings().get('low_risk_mode', True):
+            return key, None, 0
+        fetched = time.time()
+        if key == active_key:
+            cached_email = all_data[key].get('email')
+            if not email and cached_email not in (None, '', 'Unknown', '当前账号'):
+                email = cached_email
+            usage = fetch_active_usage_via_cli(known_email=email)
+            if usage:
+                return key, usage if get_current_keychain_token() == token else None, fetched
+        return key, fetch_antigravity_usage(token, known_email=email), fetched
+
+    updates = {}
+    if tasks and (force_refresh or cache.get('quota_summary_version') != 2
+                  or not all(fresh_cached_quota(cache, key, all_data[key]) for key in tasks)):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for key, usage, fetched in executor.map(fetch_one, tasks.items()):
+                if usage:
+                    if usage.get('email') in (None, '', 'Unknown'):
+                        usage['email'] = emails[key]
+                    updates[key] = (usage, fetched, unsaved_token_hash if key == active_key else None)
+                    all_data[key] = preserve_gemini_weekly(usage, all_data[key])
+
+    if (updates or cache.get('active_key') != active_key
+            or cache.get('active_token_hash', cache.get('unsaved_token_hash')) != unsaved_token_hash):
+        merge_usage_cache(active_key, unsaved_token_hash, checked_at, updates)
+
+    for key, usage in all_data.items():
+        if key not in updates:
+            usage = recalculate_cached_usage(usage)
+        all_data[key] = dict(usage, is_snapshot=key != active_key and key not in updates and has_cached_quota(usage))
+    return all_data, active_key
+
+def snapshot_active_account():
+    """Capture the outgoing account before changing the credential."""
+    try:
+        cache = read_usage_cache()
+        manifest = load_manifest()
+        token = get_current_keychain_token()
+        if not token:
+            return
+        checked_at = time.time()
+        key, tasks = find_usage_accounts(manifest, token, low_risk=True)
+        token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+        cached_accounts = cache.get('accounts', {})
+        same_unsaved = cache.get('unsaved_token_hash') == token_hash
+        unsaved_token_hash = token_hash if key == '当前账号' else None
+        cached = cached_accounts.get(key, {}) if unsaved_token_hash is None or same_unsaved else {}
+
+        def fresh_snapshot(key, usage):
+            if not (QUOTA_WINDOWS.keys() <= usage.keys() and has_cached_quota(usage)):
+                return False
+            fetched_ts = (cache.get('fetched_at') or {}).get(key)
+            if isinstance(fetched_ts, (int, float)) and time.time() - fetched_ts < 180:
+                return True
+            return fresh_cached_quota(cache, key, usage)
+
+        if fresh_snapshot(key, cached):
+            return
+        unsaved = cached_accounts.get('当前账号', {})
+        email = tasks[key][1] or cached.get('email')
+        if key != '当前账号' and same_unsaved and fresh_snapshot('当前账号', unsaved):
+            # The wizard may just have saved this token under a manifest key.
+            usage = dict(unsaved, email=email or unsaved.get('email'))
+            fetched = cache['fetched_at']['当前账号']
+        else:
+            fetched = time.time()
+            usage = fetch_active_usage_via_cli(known_email=email) or fetch_antigravity_usage(
+                token, known_email=email, deadline=time.monotonic() + 1.5,
+            )
+        if usage and has_cached_quota(usage) and get_current_keychain_token() == token:
+            merge_usage_cache(key, unsaved_token_hash, checked_at,
+                              {key: (usage, fetched, unsaved_token_hash)})
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+def print_usage_json(force_refresh=False, query_all=False):
+    low_risk = load_settings().get('low_risk_mode', True)
+    with redirect_stdout(sys.stderr):
+        all_data, active_key = collect_all_accounts_usage(
+            force_refresh=force_refresh,
+            low_risk=False if query_all else None,
+        )
+
+    accounts = []
+    for key in sorted(all_data, key=lambda key: (key != active_key, key)):
+        usage = all_data[key]
+        account = {
+            'key': key,
+            'email': usage.get('email') or key,
+            'is_active': key == active_key,
+            'is_snapshot': usage['is_snapshot'],
+        }
+        legacy_names = {'daily': 'Daily Limit (Gemini)', 'weekly': 'Weekly Limit (Claude & GPT)'}
+        for period in (*legacy_names, *QUOTA_WINDOWS):
+            quota = usage.get(period) or {}
+            pct = usage_percentage(quota, legacy_names.get(period))
+            countdown = quota.get('resets_in')
+            reset_time = quota.get('reset_time')
+            pct_field = 'remaining_pct' if period in legacy_names else 'pct'
+            account[f'{period}_{pct_field}'] = pct
+            account[f'{period}_resets_in'] = countdown if pct is not None and countdown not in (None, '', 'N/A') else '--'
+            if period in legacy_names:
+                account[f'{period}_reset_time'] = reset_time if pct is not None else None
+            else:
+                account[f'{period}_reset_time'] = reset_time if pct is not None and reset_time not in ('', 'N/A') else None
+                account[f'{period}_reset_iso'] = (quota.get('reset_iso') or '') if pct is not None else ''
+        accounts.append(account)
+    print(json.dumps({'low_risk_mode': low_risk, 'active_key': active_key, 'accounts': accounts},
+                     ensure_ascii=False, allow_nan=False))
+
+def open_claude_usage_window(target_key=None, force_refresh=False, open_browser=True):
+    """Fetch usage and open the native macOS popup window (or browser fallback)."""
+    all_data, active_key = collect_all_accounts_usage(force_refresh=force_refresh)
+    all_data = {key: usage for key, usage in all_data.items() if usage.get('daily')}
 
     if not all_data:
-        tasks = {}
-        for k, v in manifest.items():
-            tf = v.get('token_file')
-            if tf and os.path.exists(tf):
-                try:
-                    tok = open(tf).read().strip()
-                    if curr_token and tok == curr_token:
-                        active_key = k
-                    tasks[k] = (tok, v.get('email'))
-                except Exception:
-                    pass
-
-        if curr_token and not active_key:
-            tasks['Active Account'] = (curr_token, None)
-            active_key = 'Active Account'
-
-        import concurrent.futures
-        def _fetch_one(item):
-            name, (tok, email) = item
-            return name, fetch_antigravity_usage(tok, known_email=email)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-            for name, u in executor.map(_fetch_one, tasks.items()):
-                if u:
-                    all_data[name] = u
-
-        try:
-            with open(cache_path, "w") as f:
-                json.dump(all_data, f)
-        except Exception:
-            pass
-
-    if not all_data:
-        ui_alert("Error", "Could not retrieve Antigravity usage. Please check your internet connection or sign in to Antigravity first.", is_critical=True)
+        ui_alert("错误", "无法获取 Antigravity 额度，请检查网络连接或先登录 Antigravity。", is_critical=True)
         return
 
-    chosen_key = target_key if (target_key and target_key in all_data) else (active_key or list(all_data.keys())[0])
+    chosen_key = target_key if target_key in all_data else (active_key if active_key in all_data else next(iter(all_data)))
     dashboard_path = generate_claude_html_dashboard(all_data, chosen_key)
     
+    if not open_browser:
+        return dashboard_path
+
     play_sound("Glass")
     
+    menubar_bin = "/Applications/AntigravityMenuBar.app/Contents/MacOS/AntigravityMenuBar"
+    if IS_MACOS and os.path.exists(menubar_bin):
+        code, _, _ = run_cmd(['pgrep', '-x', 'AntigravityMenuBar'])
+        if code != 0:
+            subprocess.Popen(['open', '/Applications/AntigravityMenuBar.app'])
+            time.sleep(0.8)
+        subprocess.Popen([menubar_bin, '--trigger-usage'])
+        return dashboard_path
+
     chrome_path = "/Applications/Google Chrome.app"
     if IS_MACOS and os.path.exists(chrome_path):
         subprocess.Popen(['open', '-a', 'Google Chrome', f'file://{dashboard_path}'])
@@ -1008,6 +1446,7 @@ def open_claude_usage_window(target_key=None, force_refresh=False):
         subprocess.Popen(['google-chrome', f'file://{dashboard_path}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         open_url(dashboard_path)
+    return dashboard_path
 
 def get_current_keychain_token():
     """Retrieve raw base64 Go-keyring string from OS credential store."""
@@ -1139,12 +1578,12 @@ def save_current_account(custom_label=None):
     """Save the currently active OS account to disk."""
     token = get_current_keychain_token()
     if not token:
-        ui_alert("Error", "No active Antigravity account found in system credential store. Please sign in to Antigravity first.", is_critical=True)
+        ui_alert("错误", "在系统钥匙串中未检测到已登录的 Antigravity 账号，请先登录 Antigravity。", is_critical=True)
         return False
     
     email = extract_email_from_token(token)
     if not email:
-        email = ui_input("Save Account", "Enter email or name for this account:", default_val="my-account@gmail.com")
+        email = ui_input("保存账号", "请输入该账号的邮箱或备注名：", default_val="my-account@gmail.com")
         if not email:
             return False
 
@@ -1162,8 +1601,8 @@ def save_current_account(custom_label=None):
     }
     save_manifest(manifest)
     play_sound("Glass")
-    notify(f"Account '{key}' saved successfully!", sound=False)
-    print(f"✓ Account saved: {key}")
+    notify(f"账号 '{key}' 保存成功！", sound=False)
+    print(f"✓ 账号已保存：{key}")
     return True
 
 def get_antigravity_app_path():
@@ -1202,15 +1641,202 @@ def get_antigravity_app_path():
         return "antigravity"
     return "Antigravity"
 
+def _macos_pids_matching(prefixes):
+    """Return PIDs (excluding current process) whose executable path matches any prefix."""
+    code, out, _ = run_cmd(['ps', '-eo', 'pid=,comm='])
+    if code != 0 or not out:
+        return []
+    me = os.getpid()
+    pids = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == me:
+            continue
+        comm = parts[1].strip()
+        if any(comm == p or comm.startswith(p) for p in prefixes):
+            pids.append(pid)
+    return pids
+
+def _macos_signal_pids(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+def _macos_antigravity_running(app_path):
+    return bool(_macos_pids_matching([
+        f"{app_path}/Contents/MacOS/Antigravity",
+        "/Applications/Antigravity IDE.app/Contents/MacOS/",
+    ]))
+
+def _wait_for_exit(check_fn, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        if not check_fn():
+            return True
+        time.sleep(0.25)
+    return not check_fn()
+
+def refresh_token_payload_if_needed(token_str, min_valid_secs=300):
+    """Refresh an expired/near-expiry go-keyring OAuth access_token locally before Keychain write."""
+    if not token_str or not token_str.startswith('go-keyring-base64:'):
+        return token_str, False
+    try:
+        import datetime
+        raw_b64 = token_str.split('go-keyring-base64:', 1)[1]
+        data = json.loads(base64.b64decode(raw_b64).decode('utf-8'))
+        t_obj = data.get('token')
+        if not isinstance(t_obj, dict):
+            return token_str, False
+        rf = t_obj.get('refresh_token')
+        if not rf:
+            return token_str, False
+
+        needs_refresh = True
+        expiry_str = t_obj.get('expiry')
+        if isinstance(expiry_str, str) and expiry_str:
+            try:
+                exp_dt = datetime.datetime.fromisoformat(expiry_str.replace('Z', '+00:00'))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                if (exp_dt - now_utc).total_seconds() > min_valid_secs:
+                    needs_refresh = False
+            except ValueError:
+                needs_refresh = True
+
+        if not needs_refresh:
+            return token_str, False
+
+        params = urllib.parse.urlencode({
+            'client_id': OAUTH_CLIENT_ID,
+            'client_secret': OAUTH_CLIENT_SECRET,
+            'grant_type': 'refresh_token',
+            'refresh_token': rf,
+        }).encode('utf-8')
+        req = urllib.request.Request('https://oauth2.googleapis.com/token', data=params)
+        tok_resp = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=6.0, context=_SSL_CTX) as r:
+                    tok_resp = json.loads(r.read().decode('utf-8'))
+                break
+            except (urllib.error.URLError, OSError):
+                if attempt == 2:
+                    return token_str, False
+                time.sleep(0.25 * (attempt + 1))
+
+        new_at = tok_resp.get('access_token') if isinstance(tok_resp, dict) else None
+        if not new_at:
+            return token_str, False
+
+        expires_in = int(tok_resp.get('expires_in', 3599) or 3599)
+        new_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=expires_in)).astimezone()
+        t_obj['access_token'] = new_at
+        t_obj['expires_in'] = expires_in
+        t_obj['expiry'] = new_exp.isoformat()
+        if tok_resp.get('token_type'):
+            t_obj['token_type'] = tok_resp['token_type']
+        if tok_resp.get('refresh_token'):
+            t_obj['refresh_token'] = tok_resp['refresh_token']
+        data['token'] = t_obj
+        encoded = 'go-keyring-base64:' + base64.b64encode(
+            json.dumps(data, separators=(',', ':')).encode('utf-8')
+        ).decode('ascii')
+        return encoded, True
+    except Exception:
+        return token_str, False
+
+def _spawn_macos_relaunch_watchdog(app_path, watch_secs=20.0):
+    """Watch the freshly launched Antigravity for up to watch_secs and auto-reopen once if it exits."""
+    main_bin = f"{app_path}/Contents/MacOS/Antigravity"
+    lock_path = os.path.join(ACCOUNTS_DIR, 'switch.lock')
+    watcher_code = (
+        "import os, subprocess, time, fcntl\n"
+        f"app_path = {app_path!r}\n"
+        f"main_bin = {main_bin!r}\n"
+        f"lock_path = {lock_path!r}\n"
+        "def running():\n"
+        "    r = subprocess.run(['ps', '-eo', 'comm='], capture_output=True, text=True)\n"
+        "    return any(line.strip() == main_bin for line in r.stdout.splitlines())\n"
+        "def switch_busy():\n"
+        "    try:\n"
+        "        f = open(lock_path, 'w')\n"
+        "        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "        fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+        "        f.close()\n"
+        "        return False\n"
+        "    except OSError:\n"
+        "        return True\n"
+        "saw_up = False\n"
+        f"end = time.monotonic() + {float(watch_secs)}\n"
+        "while time.monotonic() < end:\n"
+        "    if running():\n"
+        "        saw_up = True\n"
+        "    elif saw_up:\n"
+        "        time.sleep(0.8)\n"
+        "        if not running() and not switch_busy():\n"
+        "            subprocess.run(['open', '-a', app_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "        break\n"
+        "    time.sleep(0.5)\n"
+    )
+    try:
+        subprocess.Popen(
+            [sys.executable, '-c', watcher_code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
 def restart_antigravity():
-    """Cleanly terminate Antigravity and language server, then restart."""
+    """Gracefully quit Antigravity so locks/helpers clear, then relaunch reliably."""
     if IS_MACOS:
+        import signal
         app_path = get_antigravity_app_path()
-        run_cmd(['pkill', '-9', '-f', f"{app_path}/Contents/MacOS/Antigravity"])
-        run_cmd(['pkill', '-9', '-f', "Antigravity IDE.app/Contents/MacOS"])
-        run_cmd(['pkill', '-9', '-f', "Contents/Resources/bin/language_server"])
-        time.sleep(1)
-        run_cmd(['open', app_path])
+        main_prefixes = [
+            f"{app_path}/Contents/MacOS/Antigravity",
+            "/Applications/Antigravity IDE.app/Contents/MacOS/",
+        ]
+        all_prefixes = [
+            f"{app_path}/Contents/MacOS/Antigravity",
+            f"{app_path}/Contents/Frameworks/Antigravity Helper",
+            f"{app_path}/Contents/Resources/bin/language_server",
+            "/Applications/Antigravity IDE.app/Contents/MacOS/",
+        ]
+
+        # 1. Ask Antigravity to quit gracefully so Electron releases SingletonLock cleanly
+        if _macos_pids_matching(main_prefixes):
+            osascript('tell application "Antigravity" to quit')
+            _wait_for_exit(lambda: bool(_macos_pids_matching(main_prefixes)), 5.0)
+
+        # 2. Gentle SIGTERM for any remaining Antigravity processes
+        rem = _macos_pids_matching(all_prefixes)
+        if rem:
+            _macos_signal_pids(rem, signal.SIGTERM)
+            _wait_for_exit(lambda: bool(_macos_pids_matching(all_prefixes)), 2.5)
+
+        # 3. Last resort SIGKILL only for stubborn stragglers
+        rem = _macos_pids_matching(all_prefixes)
+        if rem:
+            _macos_signal_pids(rem, signal.SIGKILL)
+            _wait_for_exit(lambda: bool(_macos_pids_matching(all_prefixes)), 2.0)
+
+        # Wait briefly for LaunchServices and Electron locks to finish clearing
+        time.sleep(1.0)
+        run_cmd(['open', '-a', app_path])
+
+        # Verify initial startup and keep a short detached watchdog in case Antigravity
+        # exits once (~5-15s later) after detecting the swapped account.
+        time.sleep(2.5)
+        if not _macos_pids_matching(main_prefixes):
+            run_cmd(['open', '-a', app_path])
+        _spawn_macos_relaunch_watchdog(app_path, watch_secs=20.0)
     elif IS_LINUX:
         run_cmd(['pkill', '-9', '-f', "language_server"])
         run_cmd(['pkill', '-9', '-x', "antigravity"])
@@ -1229,32 +1855,82 @@ def restart_antigravity():
 
 def switch_to_account(account_key):
     """Switch active Antigravity account in credential store and restart app."""
-    manifest = load_manifest()
-    if account_key not in manifest:
-        ui_alert("Error", f"Account '{account_key}' not found in saved list.", is_critical=True)
-        return False
-    
-    token_file = manifest[account_key].get('token_file')
-    if not token_file or not os.path.exists(token_file):
-        ui_alert("Error", f"Token file for '{account_key}' is missing.", is_critical=True)
-        return False
-        
-    with open(token_file, 'r') as f:
-        token = f.read().strip()
-        
-    # Write to OS credential store
-    ok, err = set_keychain_token(token)
-    if not ok:
-        ui_alert("Error", f"Failed to update credential store: {err}", is_critical=True)
-        return False
+    os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+    lock_file = None
+    if not IS_WINDOWS:
+        try:
+            import fcntl
+            lock_file = open(os.path.join(ACCOUNTS_DIR, 'switch.lock'), 'w')
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if lock_file:
+                lock_file.close()
+            notify("正在切换账号中，请勿重复点击", sound=False)
+            return False
 
-    # Restart Antigravity
-    restart_antigravity()
-    
-    play_sound("Hero")
-    notify(f"Switched to {account_key}!", sound=False)
-    print(f"✓ Successfully switched to: {account_key}")
-    return True
+    try:
+        manifest = load_manifest()
+        if account_key not in manifest:
+            ui_alert("错误", f"已保存列表中找不到账号 '{account_key}'。", is_critical=True)
+            return False
+
+        token_file = manifest[account_key].get('token_file')
+        if not token_file or not os.path.exists(token_file):
+            ui_alert("错误", f"账号 '{account_key}' 的凭据文件缺失。", is_critical=True)
+            return False
+
+        with open(token_file, 'r') as f:
+            token = f.read().strip()
+
+        notify(f"正在切换到 {account_key}，请稍候...", sound=False)
+        snapshot_active_account()
+
+        # Sync the outgoing account's refreshed Keychain token back to its local .token file
+        curr_tok = get_current_keychain_token()
+        if curr_tok:
+            for k, v in manifest.items():
+                tf = v.get('token_file')
+                if tf and os.path.exists(tf):
+                    try:
+                        saved = open(tf).read().strip()
+                        if tokens_same_account(curr_tok, saved, v.get('email') or k) and curr_tok != saved:
+                            with open(tf, 'w') as sf:
+                                sf.write(curr_tok)
+                            break
+                    except OSError:
+                        pass
+
+        # Pre-refresh target access_token if expired so Antigravity boots with a fresh session
+        fresh_token, refreshed = refresh_token_payload_if_needed(token)
+        if refreshed:
+            token = fresh_token
+            try:
+                with open(token_file, 'w') as tf_out:
+                    tf_out.write(token)
+            except OSError:
+                pass
+
+        # Write to OS credential store
+        ok, err = set_keychain_token(token)
+        if not ok:
+            ui_alert("错误", f"更新系统钥匙串失败：{err}", is_critical=True)
+            return False
+
+        # Restart Antigravity
+        restart_antigravity()
+
+        play_sound("Hero")
+        notify(f"已切换到 {account_key}！", sound=False)
+        print(f"✓ 已成功切换到：{account_key}")
+        return True
+    finally:
+        if lock_file:
+            try:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_file.close()
 
 def add_account_wizard():
     """Interactive guided wizard to log in and automatically save a new Gmail account."""
@@ -1269,28 +1945,30 @@ def add_account_wizard():
         )
         if not is_saved:
             ans = ui_confirm(
-                "Save Active Session",
-                "⚠️ Your currently active account is not saved yet.\n\nSave it first before switching to a new account?",
-                buttons=["Save Active First", "Skip & Logout", "Cancel"],
+                "保存当前登录账号",
+                "⚠️ 你当前正在使用的账号尚未保存。\n\n在切换登录新账号之前，是否先保存当前账号？",
+                buttons=["先保存当前账号", "跳过并退出登录", "取消"],
                 default_idx=1,
                 icon="caution"
             )
-            if ans == "Cancel" or not ans:
+            if ans == "取消" or not ans:
                 return
-            if ans == "Save Active First":
+            if ans == "先保存当前账号":
                 if not save_current_account():
                     return
 
     # 2. Confirm logout & launch login
     step1 = ui_confirm(
-        "Add New Account Wizard",
-        "🧙‍♂️ Add New Account Wizard\n\nStep 1: Antigravity will restart in login mode.\nStep 2: Sign in with your new Gmail inside Antigravity.\nStep 3: This wizard will automatically capture and save your new account!",
-        buttons=["Cancel", "Start Login"],
+        "添加新账号向导",
+        "🧙‍♂️ 添加新账号向导\n\n第 1 步：Antigravity 将以登录模式重启。\n第 2 步：在 Antigravity 中登录你的新 Google 账号。\n第 3 步：向导会自动捕获并保存该新账号！",
+        buttons=["取消", "开始登录"],
         default_idx=2,
         icon="note"
     )
-    if step1 != "Start Login":
+    if step1 != "开始登录":
         return
+
+    snapshot_active_account()
 
     # Remove current token from keyring
     delete_keychain_token()
@@ -1300,44 +1978,44 @@ def add_account_wizard():
     # 3. Wait for user to complete login in Antigravity
     while True:
         step2 = ui_confirm(
-            "Waiting for Login",
-            "⏳ Waiting for Login...\n\nPlease complete sign-in with your new Gmail inside Antigravity.\n\nWhen done, click \"I Have Signed In\" below:",
-            buttons=["Cancel", "I Have Signed In"],
+            "等待登录",
+            "⏳ 等待登录中...\n\n请在 Antigravity 中完成新 Google 账号的登录。\n\n登录完成后，点击下方“我已完成登录”：",
+            buttons=["取消", "我已完成登录"],
             default_idx=2,
             icon="note"
         )
-        if step2 != "I Have Signed In":
+        if step2 != "我已完成登录":
             return
 
         new_tok = get_current_keychain_token()
         if new_tok and new_tok != curr:
             email = extract_email_from_token(new_tok)
-            def_label = email if email else f"Account {len(manifest) + 1}"
-            label = ui_input("Save Account", "🎉 Login detected!\n\nEnter a friendly name/label for this account:", default_val=def_label)
+            def_label = email if email else f"账号 {len(manifest) + 1}"
+            label = ui_input("保存账号", "🎉 已检测到登录！\n\n请输入该账号的备注名称：", default_val=def_label)
             label = label.strip() if label else def_label
             save_current_account(custom_label=label)
             play_sound("Hero")
-            ui_alert("Success", f"✅ Account '{label}' saved successfully!\n\nYou can now switch between accounts with 1 click.")
+            ui_alert("成功", f"✅ 账号 '{label}' 已保存！\n\n现在可以一键切换多个账号了。")
             return
         elif new_tok and new_tok == curr:
             retry = ui_confirm(
-                "Same Account Detected",
-                "⚠️ Same account detected.\n\nPlease log in with a different Gmail account in Antigravity.",
-                buttons=["Cancel", "Try Again"],
+                "检测到相同账号",
+                "⚠️ 检测到登录的是同一个账号。\n\n请在 Antigravity 中使用另一个 Google 账号登录。",
+                buttons=["取消", "重试"],
                 default_idx=2,
                 icon="caution"
             )
-            if retry != "Try Again":
+            if retry != "重试":
                 return
         else:
             retry = ui_confirm(
-                "No Login Detected",
-                "⚠️ No active login detected in Antigravity yet.\n\nPlease ensure you completed Google sign-in in the Antigravity window.",
-                buttons=["Cancel", "Try Again"],
+                "未检测到登录",
+                "⚠️ 尚未检测到 Antigravity 的登录状态。\n\n请确认你已在 Antigravity 窗口中完成 Google 账号登录。",
+                buttons=["取消", "重试"],
                 default_idx=2,
                 icon="caution"
             )
-            if retry != "Try Again":
+            if retry != "重试":
                 return
 
 def logout_and_add_account():
@@ -1368,54 +2046,54 @@ def main_menu():
     items = []
     for k in sorted(manifest.keys()):
         if k == active_key:
-            items.append(f"🟢 [ACTIVE] {k}")
+            items.append(f"🟢 [当前使用] {k}")
         else:
-            items.append(f"⚡️ Switch to: {k}")
+            items.append(f"⚡️ 切换到：{k}")
         
     items.append("─────────────────────────────")
-    curr_display = active_email or (active_key if active_key else "Active Session") if curr_token else "Not Signed In"
+    curr_display = active_email or (active_key if active_key else "当前已登录") if curr_token else "未登录"
     
     usage_info_line = ""
     if active_usage:
         sess = active_usage.get('session', {})
         u_pct = sess.get('used_pct', 0.0)
         r_in = sess.get('resets_in', 'N/A')
-        usage_info_line = f" • ⚡️ {u_pct}% used"
+        usage_info_line = f" • ⚡️ 已用 {u_pct}%"
         if r_in != 'N/A':
-            usage_info_line += f" (Resets: {r_in})"
+            usage_info_line += f"（重置：{r_in}）"
             
-    items.append("📊 View Usage & Limits (Claude Style)")
-    items.append(f"💾 Save Current Account ({curr_display})")
-    items.append("➕ Add New Account (Guided Wizard)")
+    items.append("📊 查看额度与限额面板")
+    items.append(f"💾 保存当前账号（{curr_display}）")
+    items.append("➕ 添加新账号（引导向导）")
     if manifest:
-        items.append("🗑 Remove a Saved Account")
+        items.append("🗑 移除已保存的账号")
     items.append("─────────────────────────────")
-    items.append("⭐ About & Star on GitHub (by Rick Sanchez)")
+    items.append("⭐ 关于与 GitHub 仓库")
         
     arch_info = get_arch_label()
-    prompt = f"🚀 Antigravity Account Switcher\n{arch_info} • by Rick Sanchez\n🟢 Active Account: {curr_display}{usage_info_line}\n\nChoose an action:"
+    prompt = f"🚀 Antigravity 账号切换器\n{arch_info}\n🟢 当前账号：{curr_display}{usage_info_line}\n\n请选择操作："
     
-    choice = ui_choose_from_list(prompt, items, title="Antigravity Account Switcher")
+    choice = ui_choose_from_list(prompt, items, title="Antigravity 账号切换器")
     if not choice or "──────" in choice:
         return
 
-    if choice.startswith("⚡️ Switch to: "):
-        acc = choice.replace("⚡️ Switch to: ", "").strip()
+    if choice.startswith("⚡️ 切换到："):
+        acc = choice.replace("⚡️ 切换到：", "").strip()
         switch_to_account(acc)
-    elif choice.startswith("🟢 [ACTIVE] "):
+    elif choice.startswith("🟢 [当前使用] "):
         play_sound("Tink")
-        ui_alert("Active Account", "This account is already active!")
-    elif choice == "📊 View Usage & Limits (Claude Style)":
+        ui_alert("当前账号", "该账号已经是当前正在使用的账号！")
+    elif choice == "📊 查看额度与限额面板":
         open_claude_usage_window(active_key)
-    elif choice.startswith("💾 Save Current Account"):
+    elif choice.startswith("💾 保存当前账号"):
         save_current_account()
-    elif choice.startswith("➕ Add New Account") or choice.startswith("➕ Add New Gmail"):
+    elif choice.startswith("➕ 添加新账号"):
         logout_and_add_account()
-    elif choice.startswith("⭐ About"):
+    elif choice.startswith("⭐ 关于"):
         show_about()
-    elif choice.startswith("🗑 Remove a Saved Account"):
+    elif choice.startswith("🗑 移除已保存的账号"):
         del_items = list(manifest.keys())
-        del_choice = ui_choose_from_list("Select an account to remove from Switcher:", del_items, title="Remove Account")
+        del_choice = ui_choose_from_list("请选择要从切换器中移除的账号：", del_items, title="移除账号")
         if del_choice and del_choice in manifest:
             tf = manifest[del_choice].get('token_file')
             if tf and os.path.exists(tf):
@@ -1426,12 +2104,18 @@ def main_menu():
             del manifest[del_choice]
             save_manifest(manifest)
             play_sound("Submarine")
-            notify(f"Removed account {del_choice}", sound=False)
+            notify(f"已移除账号 {del_choice}", sound=False)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=f"Antigravity Account Switcher by {AUTHOR_NAME}")
     parser.add_argument('-u', '--usage', action='store_true', help="Display Antigravity usage in Claude Code CLI style")
     parser.add_argument('--usage-gui', action='store_true', help="Open interactive Claude-style desktop usage dashboard")
+    parser.add_argument('--usage-html', action='store_true', help="Generate usage dashboard HTML without opening a browser")
+    parser.add_argument('--usage-json', action='store_true', help="Print saved account quotas as JSON")
+    parser.add_argument('--set-low-risk', choices=('on', 'off', 'true', 'false'),
+                        help="Set low-risk mode for quota queries")
+    parser.add_argument('--force', action='store_true', help="Bypass local cache when fetching usage")
+    parser.add_argument('--all', action='store_true', help="Query all saved accounts even when low-risk mode is enabled")
     parser.add_argument('--list', action='store_true', help="List saved accounts")
     parser.add_argument('--switch', type=str, help="Switch to specific account")
     parser.add_argument('--save', nargs='?', const='', help="Save current account with optional name")
@@ -1442,7 +2126,13 @@ if __name__ == '__main__':
     parser.add_argument('--get-token', action='store_true', help="Print currently active token to stdout")
     args = parser.parse_args()
 
-    if args.get_token:
+    if args.set_low_risk is not None:
+        settings = load_settings()
+        settings['low_risk_mode'] = args.set_low_risk in ('on', 'true')
+        save_settings(settings)
+    elif args.usage_json:
+        print_usage_json(force_refresh=args.force, query_all=args.all)
+    elif args.get_token:
         curr = get_current_keychain_token()
         if curr:
             print(curr)
@@ -1453,10 +2143,14 @@ if __name__ == '__main__':
         if not curr:
             print("\n❌ No active Antigravity session found in credential store. Please sign in first.\n")
             sys.exit(1)
-        usage = fetch_antigravity_usage(curr)
+        key, tasks = find_usage_accounts(load_manifest(), curr, low_risk=True)
+        email = tasks[key][1]
+        usage = fetch_active_usage_via_cli(known_email=email) or fetch_antigravity_usage(curr, known_email=email)
         print_claude_cli_usage(usage)
+    elif args.usage_html:
+        open_claude_usage_window(force_refresh=args.force, open_browser=False)
     elif args.usage_gui:
-        open_claude_usage_window()
+        open_claude_usage_window(force_refresh=args.force)
     elif args.list:
         m = load_manifest()
         curr = get_current_keychain_token()

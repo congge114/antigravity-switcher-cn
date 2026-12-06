@@ -1,218 +1,970 @@
 import Cocoa
 import Foundation
+import WebKit
 
-class MenuBarManager: NSObject, NSMenuDelegate {
-    var statusItem: NSStatusItem!
-    let agyBin: String
+let showUsageNotification = Notification.Name("com.m4tinbeigi.antigravity.showUsage")
+
+if CommandLine.arguments.contains("--trigger-usage") {
+    DistributedNotificationCenter.default().postNotificationName(
+        showUsageNotification,
+        object: nil,
+        userInfo: nil,
+        deliverImmediately: true
+    )
+    exit(0)
+}
+
+class UsageWindowController: NSObject, WKScriptMessageHandler, NSWindowDelegate {
+    var window: NSWindow?
+    var webView: WKWebView?
+    let onRefreshRequested: () -> Void
+
+    init(onRefreshRequested: @escaping () -> Void) {
+        self.onRefreshRequested = onRefreshRequested
+        super.init()
+    }
+
+    func show(htmlPath: String) {
+        DispatchQueue.main.async {
+            if self.window == nil {
+                let rect = NSRect(x: 0, y: 0, width: 480, height: 700)
+                let win = NSWindow(
+                    contentRect: rect,
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.title = "Antigravity 额度监控"
+                win.titlebarAppearsTransparent = true
+                win.backgroundColor = NSColor(red: 11/255.0, green: 15/255.0, blue: 25/255.0, alpha: 1.0)
+                win.appearance = NSAppearance(named: .darkAqua)
+                win.isReleasedWhenClosed = false
+                win.delegate = self
+                win.center()
+
+                let config = WKWebViewConfiguration()
+                config.userContentController.add(self, name: "refresh")
+                let wv = WKWebView(frame: win.contentView!.bounds, configuration: config)
+                wv.autoresizingMask = [.width, .height]
+                wv.setValue(false, forKey: "drawsBackground")
+                win.contentView?.addSubview(wv)
+
+                self.window = win
+                self.webView = wv
+            }
+
+            let fileURL = URL(fileURLWithPath: htmlPath)
+            let dirURL = fileURL.deletingLastPathComponent()
+            self.webView?.loadFileURL(fileURL, allowingReadAccessTo: dirURL)
+            self.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "refresh" {
+            onRefreshRequested()
+        }
+    }
+}
+
+private struct QuotaAccount: Decodable, Equatable {
+    let key: String
+    let email: String
+    let isActive: Bool
+    let isSnapshot: Bool
+    let gemini5h: QuotaDisplay?
+    let geminiWeekly: QuotaDisplay?
+    let claude5h: QuotaDisplay?
+    let claudeWeekly: QuotaDisplay?
+
+    var hasQuota: Bool { [gemini5h, geminiWeekly, claude5h, claudeWeekly].contains { $0 != nil } }
+
+    init(key: String, email: String, isActive: Bool, isSnapshot: Bool,
+         gemini5h: QuotaDisplay? = nil, geminiWeekly: QuotaDisplay? = nil,
+         claude5h: QuotaDisplay? = nil, claudeWeekly: QuotaDisplay? = nil) {
+        self.key = key
+        self.email = email
+        self.isActive = isActive
+        self.isSnapshot = isSnapshot
+        self.gemini5h = gemini5h
+        self.geminiWeekly = geminiWeekly
+        self.claude5h = claude5h
+        self.claudeWeekly = claudeWeekly
+    }
+
+    private struct Field: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(_ value: String) { stringValue = value }
+        init?(stringValue: String) { self.init(stringValue) }
+        init?(intValue: Int) { return nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        let now = Date()
+        func quota(_ prefix: String) throws -> QuotaDisplay? {
+            try CachedQuota(
+                remainingPct: fields.decodeIfPresent(Double.self, forKey: Field("\(prefix)_pct")),
+                resetsIn: fields.decodeIfPresent(String.self, forKey: Field("\(prefix)_resets_in")),
+                resetTime: fields.decodeIfPresent(String.self, forKey: Field("\(prefix)_reset_time")),
+                resetISO: fields.decodeIfPresent(String.self, forKey: Field("\(prefix)_reset_iso"))
+            ).display(at: now)
+        }
+        try self.init(
+            key: fields.decode(String.self, forKey: Field("key")),
+            email: fields.decode(String.self, forKey: Field("email")),
+            isActive: fields.decode(Bool.self, forKey: Field("is_active")),
+            isSnapshot: fields.decode(Bool.self, forKey: Field("is_snapshot")),
+            gemini5h: quota("gemini_5h"), geminiWeekly: quota("gemini_weekly"),
+            claude5h: quota("claude_5h"), claudeWeekly: quota("claude_weekly")
+        )
+    }
+}
+
+private struct UsageSnapshot: Decodable {
+    let activeKey: String?
+    let accounts: [QuotaAccount]
+
+    enum CodingKeys: String, CodingKey {
+        case activeKey = "active_key"
+        case accounts
+    }
+}
+
+private struct QuotaDisplay: Equatable {
+    let pct: Double
+    let countdown: String
+    let resetTime: String?
+}
+
+private struct CachedQuota: Decodable {
+    let remainingPct: Double?
+    let resetsIn: String?
+    let resetTime: String?
+    let resetISO: String?
+
+    private static let iso8601 = ISO8601DateFormatter()
+    private static let fractionalISO8601: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    enum CodingKeys: String, CodingKey {
+        case remainingPct = "remaining_pct"
+        case resetsIn = "resets_in"
+        case resetTime = "reset_time"
+        case resetISO = "reset_iso"
+    }
+
+    func display(at now: Date) -> QuotaDisplay? {
+        guard let remainingPct = remainingPct, remainingPct.isFinite else { return nil }
+        guard let resetISO = resetISO,
+              let target = Self.fractionalISO8601.date(from: resetISO) ?? Self.iso8601.date(from: resetISO)
+        else { return QuotaDisplay(pct: remainingPct, countdown: resetsIn ?? "--", resetTime: resetTime) }
+        guard Calendar(identifier: .iso8601).component(.year, from: target) > 1971 else {
+            return QuotaDisplay(pct: remainingPct, countdown: "--", resetTime: nil)
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss zzz"
+        let localTime = formatter.string(from: target)
+        let remaining = target.timeIntervalSince(now)
+        if remaining <= 0 { return QuotaDisplay(pct: 100, countdown: "已重置", resetTime: localTime) }
+        let seconds = Int(ceil(remaining))
+        let days = seconds / 86400
+        let hours = seconds % 86400 / 3600
+        let minutes = seconds % 3600 / 60
+        var parts: [String] = []
+        if days > 0 { parts.append("\(days)天") }
+        if hours > 0 { parts.append("\(hours)小时") }
+        if days == 0 && minutes > 0 { parts.append("\(minutes)分") }
+        if parts.isEmpty { parts.append("1分") }
+        return QuotaDisplay(pct: remainingPct, countdown: parts.joined(), resetTime: localTime)
+    }
+}
+
+private struct CachedAccount: Decodable {
+    let email: String?
+    let daily: CachedQuota?
+    let weekly: CachedQuota?
+    let gemini5h: CachedQuota?
+    let geminiWeekly: CachedQuota?
+    let claude5h: CachedQuota?
+    let claudeWeekly: CachedQuota?
+
+    enum CodingKeys: String, CodingKey {
+        case email
+        case daily
+        case weekly
+        case gemini5h = "gemini_5h"
+        case geminiWeekly = "gemini_weekly"
+        case claude5h = "claude_5h"
+        case claudeWeekly = "claude_weekly"
+    }
+
+    func row(key: String, email fallbackEmail: String, activeKey: String?, now: Date) -> QuotaAccount {
+        let address = email.flatMap { $0.isEmpty || $0 == "Unknown" ? nil : $0 } ?? fallbackEmail
+        let gemini5h = (gemini5h ?? daily)?.display(at: now)
+        let geminiWeekly = geminiWeekly?.display(at: now)
+        let claude5h = claude5h?.display(at: now)
+        let claudeWeekly = (claudeWeekly ?? weekly)?.display(at: now)
+        return QuotaAccount(
+            key: key, email: address, isActive: key == activeKey,
+            isSnapshot: key != activeKey && [gemini5h, geminiWeekly, claude5h, claudeWeekly].contains { $0 != nil },
+            gemini5h: gemini5h, geminiWeekly: geminiWeekly, claude5h: claude5h, claudeWeekly: claudeWeekly
+        )
+    }
+}
+
+private struct UsageCache: Decodable {
+    let activeKey: String?
+    let accounts: [String: CachedAccount]
+    let quotaSummaryVersion: Int?
+    let fetchedAt: [String: TimeInterval]?
+    let activeTokenHash: String?
+    let unsavedTokenHash: String?
+
+    enum CodingKeys: String, CodingKey {
+        case activeKey = "active_key"
+        case accounts
+        case quotaSummaryVersion = "quota_summary_version"
+        case fetchedAt = "fetched_at"
+        case activeTokenHash = "active_token_hash"
+        case unsavedTokenHash = "unsaved_token_hash"
+    }
+}
+
+class QuotaRingView: NSView {
+    static let green = NSColor(red: 0.36, green: 0.60, blue: 0.26, alpha: 1)
+
+    private let pct: Double?
+
+    init(frame: NSRect, pct: Double?) {
+        self.pct = pct
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let lineWidth: CGFloat = 2.2
+        let circle = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let track = NSBezierPath(ovalIn: circle)
+        track.lineWidth = lineWidth
+        NSColor.white.withAlphaComponent(0.15).setStroke()
+        track.stroke()
+
+        guard let pct = pct, pct.isFinite, pct > 0 else { return }
+        let color: NSColor
+        if pct > 50 {
+            color = Self.green
+        } else if pct >= 20 {
+            color = NSColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 1)
+        } else {
+            color = NSColor(red: 0.94, green: 0.27, blue: 0.27, alpha: 1)
+        }
+        color.setStroke()
+        if pct >= 100 {
+            track.stroke()
+        } else {
+            let arc = NSBezierPath()
+            arc.appendArc(
+                withCenter: NSPoint(x: circle.midX, y: circle.midY),
+                radius: circle.width / 2,
+                startAngle: 90, endAngle: 90 - CGFloat(pct / 100 * 360), clockwise: true
+            )
+            arc.lineWidth = lineWidth
+            arc.lineCapStyle = .round
+            arc.stroke()
+        }
+    }
+}
+
+private class QuotaAccountRow: NSButton {
+    let account: QuotaAccount
+    private var hoverArea: NSTrackingArea?
+    private var hovered = false
+
+    override var isFlipped: Bool { false }
+
+    init(frame: NSRect, account: QuotaAccount) {
+        self.account = account
+        super.init(frame: frame)
+        isBordered = false
+        title = ""
+        setButtonType(.momentaryPushIn)
+        setAccessibilityLabel(account.email)
+        let windows = [("Gemini 5h", account.gemini5h), ("Gemini 周", account.geminiWeekly),
+                       ("Claude 5h", account.claude5h), ("Claude 周", account.claudeWeekly)]
+        toolTip = ([account.email] + windows.map { label, quota in
+            "\(label) 重置：\(Self.availableTime(quota?.resetTime) ?? "--")"
+        }).joined(separator: "\n")
+        setAccessibilityHelp(toolTip)
+
+        let quotaStart: CGFloat = 82
+        let quotaWidth = (bounds.width - quotaStart - 10) / 2
+        let headerY = bounds.height - 26
+        let dot = NSTextField(labelWithString: account.isActive ? "●" : "○")
+        dot.frame = NSRect(x: 12, y: headerY, width: 17, height: 17)
+        dot.font = .systemFont(ofSize: 11)
+        dot.textColor = account.isActive ? QuotaRingView.green : .tertiaryLabelColor
+        addSubview(dot)
+
+        let status = account.isActive ? "当前使用" : account.isSnapshot ? "快照" : ""
+        let name = NSTextField(labelWithString: account.email)
+        name.frame = NSRect(x: 30, y: headerY, width: bounds.width - (status.isEmpty ? 42 : 108), height: 18)
+        name.font = .systemFont(ofSize: 13, weight: account.isActive ? .semibold : .regular)
+        name.lineBreakMode = .byTruncatingMiddle
+        addSubview(name)
+
+        if !status.isEmpty {
+            let badge = NSTextField(labelWithString: status)
+            badge.frame = NSRect(x: bounds.width - 70, y: headerY, width: 58, height: 16)
+            badge.font = .systemFont(ofSize: 10, weight: .medium)
+            badge.textColor = account.isActive ? QuotaRingView.green : .secondaryLabelColor
+            badge.alignment = .right
+            addSubview(badge)
+        }
+
+        for (label, y, short, weekly) in [("Gemini", 36.0, account.gemini5h, account.geminiWeekly),
+                                           ("Claude", 10.0, account.claude5h, account.claudeWeekly)] {
+            let group = NSTextField(labelWithString: label)
+            group.frame = NSRect(x: 12, y: y, width: quotaStart - 20, height: 17)
+            group.font = .systemFont(ofSize: 11, weight: .semibold)
+            group.textColor = .secondaryLabelColor
+            addSubview(group)
+            addQuota(at: quotaStart, y: y, width: quotaWidth, label: "5h", quota: short)
+            addQuota(at: quotaStart + quotaWidth, y: y, width: quotaWidth, label: "周", quota: weekly)
+        }
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    private static func availableTime(_ value: String?) -> String? {
+        guard let value = value, !value.isEmpty, value != "N/A", value != "--" else { return nil }
+        return value
+    }
+
+    private func addQuota(at x: CGFloat, y: CGFloat, width: CGFloat, label: String, quota: QuotaDisplay?) {
+        let caption = NSTextField(labelWithString: label)
+        caption.frame = NSRect(x: x, y: y, width: 22, height: 16)
+        caption.font = .systemFont(ofSize: 11, weight: .medium)
+        caption.textColor = .secondaryLabelColor
+        addSubview(caption)
+
+        let pct = quota?.pct
+        let percentage = pct.map {
+            let value = min(100, max(0, $0))
+            return String(format: "%.0f%% 剩余", value)
+        } ?? "--"
+        let text = NSTextField(labelWithString: percentage)
+        text.frame = NSRect(x: x + 25, y: y - 1, width: 74, height: 18)
+        text.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        addSubview(text)
+        addSubview(QuotaRingView(frame: NSRect(x: x + 101, y: y, width: 16, height: 16), pct: pct))
+
+        let resetLabel = Self.availableTime(quota?.countdown) ?? (pct == 100 ? "已满" : "--")
+        let reset = NSTextField(labelWithString: resetLabel)
+        reset.frame = NSRect(x: x + 127, y: y, width: width - 131, height: 16)
+        reset.font = .systemFont(ofSize: 11)
+        reset.textColor = .secondaryLabelColor
+        addSubview(reset)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        return super.hitTest(point) == nil ? nil : self
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea = hoverArea {
+            removeTrackingArea(hoverArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self, userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.withAlphaComponent(hovered && !account.isActive ? 0.12 : 0.06).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        super.draw(dirtyRect)
+    }
+}
+
+private class QuotaListView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+class MenuBarManager: NSObject, NSPopoverDelegate {
+    private var statusItem: NSStatusItem!
+    private let agyBin: String
+    private var usageWindow: UsageWindowController!
+    private let accountsDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".gemini/accounts", isDirectory: true)
+    private let popover = NSPopover()
+    private let content = NSViewController()
+    private let width: CGFloat = 540
+    private let rowHeight: CGFloat = 94
+    private var rowsView: NSScrollView?
+    private var refreshButton: NSButton!
+    private var lowRiskButton: NSButton!
+    private var lowRiskMode = true
+    private var visibleAccounts: [QuotaAccount]?
+    private var refreshing = false
+    private var isSwitching = false
+    private var pendingRefresh: (force: Bool, queryAll: Bool)?
+    private var outsideClickMonitor: Any?
+    private var localEventMonitor: Any?
 
     override init() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
             "/opt/homebrew/bin/agy-switch",
             "/usr/local/bin/agy-switch",
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy-switch").path,
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("antigravity-account-switcher/switcher_core.py").path
+            home.appendingPathComponent(".local/bin/agy-switch").path,
+            home.appendingPathComponent("antigravity-account-switcher/switcher_core.py").path
         ]
-        var found = "agy-switch"
-        for p in candidates {
-            if FileManager.default.fileExists(atPath: p) {
-                found = p
-                break
-            }
-        }
-        self.agyBin = found
+        agyBin = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) ?? "agy-switch"
         super.init()
+        usageWindow = UsageWindowController { [weak self] in
+            self?.fetchAndShowUsage(force: true)
+        }
+    }
+
+    private func makeMenuBarIcon(remainingPct: Double?) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let center = NSPoint(x: 9.0, y: 9.0)
+            let radius: CGFloat = 7.4
+            let ringWidth: CGFloat = 1.5
+
+            // Subtle outer quota ring track
+            let track = NSBezierPath()
+            track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+            track.lineWidth = ringWidth
+            NSColor.black.withAlphaComponent(0.26).setStroke()
+            track.stroke()
+
+            // Active remaining-quota arc (clockwise from 12 o'clock)
+            let pct = remainingPct.map { min(100.0, max(0.0, $0)) } ?? 100.0
+            if pct > 0.5 {
+                let arc = NSBezierPath()
+                let sweep = CGFloat(pct / 100.0) * 360.0
+                if pct >= 99.5 {
+                    arc.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+                } else {
+                    arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                    arc.lineCapStyle = .round
+                }
+                arc.lineWidth = ringWidth
+                NSColor.black.withAlphaComponent(0.95).setStroke()
+                arc.stroke()
+            }
+
+            // Sculpted Antigravity arch ("A") centered inside the ring
+            let arch = NSBezierPath()
+            arch.move(to: NSPoint(x: 5.4, y: 5.85))
+            arch.curve(
+                to: NSPoint(x: 8.15, y: 12.8),
+                controlPoint1: NSPoint(x: 6.2, y: 8.3),
+                controlPoint2: NSPoint(x: 7.05, y: 11.1)
+            )
+            arch.curve(
+                to: NSPoint(x: 9.85, y: 12.8),
+                controlPoint1: NSPoint(x: 8.55, y: 13.5),
+                controlPoint2: NSPoint(x: 9.45, y: 13.5)
+            )
+            arch.curve(
+                to: NSPoint(x: 12.6, y: 5.85),
+                controlPoint1: NSPoint(x: 10.95, y: 11.1),
+                controlPoint2: NSPoint(x: 11.8, y: 8.3)
+            )
+            arch.curve(
+                to: NSPoint(x: 10.95, y: 5.85),
+                controlPoint1: NSPoint(x: 12.45, y: 5.15),
+                controlPoint2: NSPoint(x: 11.2, y: 5.15)
+            )
+            arch.curve(
+                to: NSPoint(x: 9.0, y: 9.85),
+                controlPoint1: NSPoint(x: 10.3, y: 8.0),
+                controlPoint2: NSPoint(x: 9.7, y: 9.85)
+            )
+            arch.curve(
+                to: NSPoint(x: 7.05, y: 5.85),
+                controlPoint1: NSPoint(x: 8.3, y: 9.85),
+                controlPoint2: NSPoint(x: 7.7, y: 8.0)
+            )
+            arch.curve(
+                to: NSPoint(x: 5.4, y: 5.85),
+                controlPoint1: NSPoint(x: 6.8, y: 5.15),
+                controlPoint2: NSPoint(x: 5.55, y: 5.15)
+            )
+            arch.close()
+            NSColor.black.setFill()
+            arch.fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Antigravity 账号切换器"
+        return image
+    }
+
+    private func activeRemainingPct(from snapshot: UsageSnapshot) -> Double? {
+        guard let active = snapshot.accounts.first(where: \.isActive) else { return nil }
+        let values = [active.gemini5h?.pct, active.claude5h?.pct].compactMap { $0 }
+        return values.min()
     }
 
     func setup() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            if let img = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.circle.fill", accessibilityDescription: "Antigravity Switcher") {
-                img.isTemplate = true
-                button.image = img
-            }
+            button.image = makeMenuBarIcon(remainingPct: nil)
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "Antigravity Switcher"
+            button.toolTip = "Antigravity 账号切换器"
+            button.target = self
+            button.action = #selector(onStatusClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        let menu = NSMenu()
-        menu.delegate = self
-        statusItem.menu = menu
-        refreshUI()
-    }
+        content.view = NSView()
+        popover.contentViewController = content
+        popover.behavior = .transient
+        popover.delegate = self
+        popover.appearance = NSAppearance(named: .darkAqua)
 
-    func runProcess(_ args: [String], background: Bool = true) {
-        let task = Process()
-        task.launchPath = "/bin/bash"
-        let fullCmd = "\"\(agyBin)\" " + args.map { "\"\($0)\"" }.joined(separator: " ")
-        task.arguments = ["-c", fullCmd]
-        task.launch()
-        if !background {
-            task.waitUntilExit()
+        let title = NSTextField(labelWithString: "Antigravity 账号额度")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.frame = NSRect(x: 22, y: 0, width: 280, height: 20)
+        title.autoresizingMask = [.minYMargin]
+        content.view.addSubview(title)
+
+        lowRiskButton = NSButton(checkboxWithTitle: "低风险", target: self, action: #selector(onLowRiskChanged))
+        lowRiskButton.toolTip = "低风险模式：仅查询当前登录账号，其他账号保留退出时额度并本地自动推算重置倒计时，避免多号轮询风控"
+        lowRiskButton.frame = NSRect(x: width - 186, y: 0, width: 78, height: 26)
+        lowRiskButton.autoresizingMask = [.minYMargin]
+        content.view.addSubview(lowRiskButton)
+        updateLowRiskSetting()
+
+        refreshButton = NSButton(title: "🔄 刷新", target: self, action: #selector(onRefresh))
+        refreshButton.bezelStyle = .rounded
+        refreshButton.toolTip = "立即强制实时查询所有已保存账号（低风险模式下点此也会执行一次全量刷新）"
+        refreshButton.frame = NSRect(x: width - 100, y: 0, width: 86, height: 26)
+        refreshButton.autoresizingMask = [.minYMargin]
+        content.view.addSubview(refreshButton)
+
+        let actions: [(String, Selector)] = [
+            ("➕ 添加账号", #selector(onAddWizard)),
+            ("💾 保存当前", #selector(onSaveAccount)),
+            ("📊 详情", #selector(onViewUsage)),
+            ("🚀 打开", #selector(onOpenAntigravity)),
+            ("退出", #selector(onQuit))
+        ]
+        let footer = NSView(frame: NSRect(x: 12, y: 10, width: width - 24, height: 26))
+        let spacing: CGFloat = 4
+        let buttonWidth = (footer.bounds.width - CGFloat(actions.count - 1) * spacing) / CGFloat(actions.count)
+        for (index, item) in actions.enumerated() {
+            let (title, action) = item
+            let button = NSButton(title: title, target: self, action: action)
+            button.bezelStyle = .rounded
+            button.font = .systemFont(ofSize: 11.5)
+            button.frame = NSRect(x: CGFloat(index) * (buttonWidth + spacing), y: 0, width: buttonWidth, height: 26)
+            footer.addSubview(button)
+        }
+        content.view.addSubview(footer)
+
+        let separator = NSBox(frame: NSRect(x: 14, y: 44, width: width - 28, height: 1))
+        separator.boxType = .separator
+        content.view.addSubview(separator)
+
+        content.view.frame.size = NSSize(width: width, height: 128)
+        title.frame.origin.y = 95
+        lowRiskButton.frame.origin.y = 93
+        refreshButton.frame.origin.y = 93
+
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(onExternalShowUsage),
+            name: showUsageNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onAppResignActive),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+
+        // Initialize menu bar icon ring with cached active 5h quota immediately on startup
+        let (initialSnapshot, _) = loadLocalUsage()
+        if let button = statusItem.button {
+            button.image = makeMenuBarIcon(remainingPct: activeRemainingPct(from: initialSnapshot))
+            button.toolTip = initialSnapshot.activeKey.map { "Antigravity 账号切换器 [\($0)]" } ?? "Antigravity 账号切换器"
         }
     }
 
-    func getCurrentKeychainToken() -> String? {
+    private func closePopover() {
+        stopDismissMonitors()
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+    }
+
+    private func startDismissMonitors() {
+        stopDismissMonitors()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            guard let self = self, self.popover.isShown else { return }
+            self.closePopover()
+        }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .keyDown]
+        ) { [weak self] event in
+            guard let self = self, self.popover.isShown else { return event }
+            if event.type == .keyDown, event.keyCode == 53 {
+                self.closePopover()
+                return nil
+            }
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                let popWin = self.popover.contentViewController?.view.window
+                let statusWin = self.statusItem.button?.window
+                if event.window !== popWin && event.window !== statusWin {
+                    self.closePopover()
+                }
+            }
+            return event
+        }
+    }
+
+    private func stopDismissMonitors() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopDismissMonitors()
+    }
+
+    @objc private func onAppResignActive() {
+        if popover.isShown {
+            closePopover()
+        }
+    }
+
+    @objc private func onStatusClick(_ button: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            onQuit()
+        } else if popover.isShown {
+            closePopover()
+        } else {
+            updateLowRiskSetting()
+            let (snapshot, needsRefresh) = loadLocalUsage()
+            render(snapshot)
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+            startDismissMonitors()
+            if needsRefresh {
+                refreshQuotas(force: false)
+            }
+        }
+    }
+
+    private var settingsURL: URL { accountsDirectory.appendingPathComponent("settings.json") }
+
+    private func readSettings() -> [String: Any] {
+        (try? Data(contentsOf: settingsURL))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    private func updateLowRiskSetting() {
+        lowRiskMode = readSettings()["low_risk_mode"] as? Bool ?? true
+        lowRiskButton.state = lowRiskMode ? .on : .off
+    }
+
+    @objc private func onLowRiskChanged() {
+        let enabled = lowRiskButton.state == .on
+        var settings = readSettings()
+        settings["low_risk_mode"] = enabled
+        do {
+            try FileManager.default.createDirectory(at: accountsDirectory, withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: settings)
+            try data.write(to: settingsURL, options: .atomic)
+        } catch {
+            updateLowRiskSetting()
+            NSSound.beep()
+            return
+        }
+
+        lowRiskMode = enabled
+        let (snapshot, needsRefresh) = loadLocalUsage()
+        render(snapshot)
+        if !enabled || needsRefresh || refreshing {
+            refreshQuotas(force: !enabled)
+        }
+    }
+
+    private func loadLocalUsage() -> (UsageSnapshot, Bool) {
+        let manifestURL = accountsDirectory.appendingPathComponent("manifest.json")
+        let cacheURL = accountsDirectory.appendingPathComponent("usage_cache.json")
+        let manifest = (try? Data(contentsOf: manifestURL))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: [String: Any]] } ?? [:]
+        let cacheDate = (try? cacheURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let cacheData = try? Data(contentsOf: cacheURL)
+        let decoder = JSONDecoder()
+        let cache = cacheData.flatMap { try? decoder.decode(UsageCache.self, from: $0) }
+        let cachedAccounts = cache?.accounts
+            ?? cacheData.flatMap { try? decoder.decode([String: CachedAccount].self, from: $0) }
+            ?? [:]
+        let activeKey = cache?.activeKey ?? (cache == nil && cachedAccounts["当前账号"] != nil ? "当前账号" : nil)
+        let hasQuotaSummary = cache?.quotaSummaryVersion == 2
+        let now = Date()
+
+        var keys = Set(manifest.keys)
+        if activeKey == "当前账号" {
+            keys.insert("当前账号")
+        }
+        let sortedKeys = keys.sorted { lhs, rhs in
+            if lhs == activeKey { return rhs != activeKey }
+            if rhs == activeKey { return false }
+            return lhs < rhs
+        }
+        let accounts = sortedKeys.map { key in
+            let matchesToken = key != "当前账号" || (cache?.activeTokenHash ?? cache?.unsavedTokenHash) == cache?.unsavedTokenHash
+            let email = (manifest[key]?["email"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key
+            if matchesToken, let entry = cachedAccounts[key] {
+                return entry.row(key: key, email: email, activeKey: activeKey, now: now)
+            }
+            return QuotaAccount(key: key, email: email, isActive: key == activeKey, isSnapshot: false)
+        }
+        let manifestDate = (try? manifestURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let liveAccounts = lowRiskMode ? accounts.filter(\.isActive) : accounts
+        let staleQuota = liveAccounts.contains { account in
+            if !account.hasQuota { return true }
+            let fetched = cache?.fetchedAt?[account.key].map(Date.init(timeIntervalSince1970:))
+                ?? (cache?.fetchedAt == nil ? cacheDate : nil)
+            return fetched.map { now.timeIntervalSince($0) >= 45 } ?? true
+        }
+        let needsRefresh = !hasQuotaSummary || activeKey == nil || staleQuota
+            || (cacheDate.map { (manifestDate ?? .distantPast) > $0 } ?? true)
+        return (UsageSnapshot(activeKey: activeKey, accounts: accounts), needsRefresh)
+    }
+
+    private func render(_ snapshot: UsageSnapshot) {
+        if let button = statusItem.button {
+            button.image = makeMenuBarIcon(remainingPct: activeRemainingPct(from: snapshot))
+            button.toolTip = snapshot.activeKey.map { "Antigravity 账号切换器 [\($0)]" } ?? "Antigravity 账号切换器"
+        }
+
+        let listHeight = CGFloat(max(1, snapshot.accounts.count)) * rowHeight
+        let screenHeight = statusItem.button?.window?.screen?.visibleFrame.height ?? 600
+        let availableRows = max(1, floor((screenHeight - 128) / rowHeight))
+        let height = min(listHeight, availableRows * rowHeight)
+        if visibleAccounts == snapshot.accounts, rowsView?.frame.height == height { return }
+        visibleAccounts = snapshot.accounts
+
+        let list = QuotaListView(frame: NSRect(x: 0, y: 0, width: width - 32, height: listHeight))
+        let scrollView = NSScrollView(frame: NSRect(x: 16, y: 51, width: list.bounds.width, height: height))
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = listHeight > height
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = list
+
+        for (index, account) in snapshot.accounts.enumerated() {
+            let frame = NSRect(x: 0, y: CGFloat(index) * rowHeight, width: list.bounds.width, height: rowHeight - 5)
+            let row = QuotaAccountRow(frame: frame, account: account)
+            if !account.isActive {
+                row.target = self
+                row.action = #selector(onSwitchAccount(_:))
+            }
+            list.addSubview(row)
+        }
+        if snapshot.accounts.isEmpty {
+            let message = NSTextField(labelWithString: "暂无已保存账号，请点击下方“保存当前”或“添加账号”")
+            message.textColor = .secondaryLabelColor
+            message.alignment = .center
+            message.frame = NSRect(x: 0, y: (rowHeight - 18) / 2, width: list.bounds.width, height: 18)
+            list.addSubview(message)
+        }
+
+        rowsView?.removeFromSuperview()
+        rowsView = scrollView
+        content.view.addSubview(scrollView)
+        let size = NSSize(width: width, height: height + 94)
+        content.view.setFrameSize(size)
+        popover.contentSize = size
+        if popover.isShown {
+            scrollView.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                scrollView.animator().alphaValue = 1
+            }
+        }
+    }
+
+    private func runProcess(_ args: [String], captureOutput: Bool = false) -> Data? {
         let task = Process()
-        task.launchPath = "/usr/bin/security"
-        task.arguments = ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        try? task.run()
+        if agyBin.hasPrefix("/") {
+            task.executableURL = URL(fileURLWithPath: agyBin)
+            task.arguments = args
+        } else {
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            task.arguments = [agyBin] + args
+        }
+
+        let output = captureOutput ? Pipe() : nil
+        if let output = output {
+            task.standardOutput = output
+        }
+        do {
+            try task.run()
+        } catch {
+            return nil
+        }
+        let data = output?.fileHandleForReading.readDataToEndOfFile() ?? Data()
         task.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           str.hasPrefix("go-keyring-base64:") {
-            return str
-        }
-        return nil
+        return task.terminationStatus == 0 ? data : nil
     }
 
-    func loadManifest() -> [String: [String: Any]] {
-        let manifestPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".gemini/accounts/manifest.json").path
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
-            return [:]
+    private func refreshQuotas(force: Bool, queryAll: Bool = false) {
+        guard !refreshing else {
+            let prev = pendingRefresh
+            pendingRefresh = (force || (prev?.force ?? false), queryAll || (prev?.queryAll ?? false))
+            return
         }
-        return json
-    }
+        refreshing = true
+        refreshButton.title = "刷新中..."
+        refreshButton.isEnabled = false
 
-    func refreshUI() {
-        let currToken = getCurrentKeychainToken()
-        let manifest = loadManifest()
-        var activeKey: String? = nil
-
-        if let tok = currToken {
-            for (k, v) in manifest {
-                if let tf = v["token_file"] as? String,
-                   let savedTok = try? String(contentsOfFile: tf, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-                   savedTok == tok {
-                    activeKey = k
-                    break
+        DispatchQueue.global(qos: .userInitiated).async {
+            var args = ["--usage-json"]
+            if force { args.append("--force") }
+            if queryAll { args.append("--all") }
+            let result = self.runProcess(args, captureOutput: true).flatMap {
+                try? JSONDecoder().decode(UsageSnapshot.self, from: $0)
+            }
+            DispatchQueue.main.async {
+                self.refreshing = false
+                if let pending = self.pendingRefresh {
+                    self.pendingRefresh = nil
+                    self.refreshQuotas(force: pending.force, queryAll: pending.queryAll)
+                    return
+                }
+                self.refreshButton.title = "🔄 刷新"
+                self.refreshButton.isEnabled = true
+                if let result = result {
+                    self.render(result)
                 }
             }
         }
+    }
 
-        DispatchQueue.main.async {
-            if let button = self.statusItem.button {
-                let label = activeKey ?? (currToken != nil ? "Active" : "Offline")
-                button.imagePosition = .imageOnly
-                button.title = ""
-                button.toolTip = "Antigravity Switcher [\(label)]"
+    private func runAccountAction(_ args: [String]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard self.runProcess(args) != nil else { return }
+            DispatchQueue.main.async {
+                self.refreshQuotas(force: false)
             }
         }
     }
 
-    // NSMenuDelegate
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
+    private var dashboardPath: String {
+        return accountsDirectory.appendingPathComponent("usage_dashboard.html").path
+    }
 
-        let currToken = getCurrentKeychainToken()
-        let manifest = loadManifest()
-        var activeKey: String? = nil
+    @objc func onExternalShowUsage() {
+        if FileManager.default.fileExists(atPath: dashboardPath) {
+            usageWindow.show(htmlPath: dashboardPath)
+        } else {
+            fetchAndShowUsage(force: false)
+        }
+    }
 
-        if let tok = currToken {
-            for (k, v) in manifest {
-                if let tf = v["token_file"] as? String,
-                   let savedTok = try? String(contentsOfFile: tf, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-                   savedTok == tok {
-                    activeKey = k
-                    break
+    func fetchAndShowUsage(force: Bool) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let args = force ? ["--usage-html", "--force"] : ["--usage-html"]
+            if self.runProcess(args) != nil, FileManager.default.fileExists(atPath: self.dashboardPath) {
+                self.usageWindow.show(htmlPath: self.dashboardPath)
+            }
+        }
+    }
+
+    @objc private func onRefresh() {
+        updateLowRiskSetting()
+        let (snapshot, _) = loadLocalUsage()
+        render(snapshot)
+        refreshQuotas(force: true, queryAll: true)
+    }
+
+    @objc private func onSwitchAccount(_ sender: QuotaAccountRow) {
+        guard !isSwitching else { return }
+        isSwitching = true
+        popover.performClose(nil)
+        statusItem.button?.toolTip = "Antigravity 账号切换器 [正在切换到 \(sender.account.key)...]"
+        let key = sender.account.key
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = self.runProcess(["--switch=" + key]) != nil
+            DispatchQueue.main.async {
+                self.isSwitching = false
+                if ok {
+                    let (snapshot, _) = self.loadLocalUsage()
+                    self.render(snapshot)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) {
+                        self.refreshQuotas(force: true)
+                    }
                 }
             }
         }
-
-        // Header Item
-        let headerTitle = activeKey != nil ? "🟢 Active: \(activeKey!)" : (currToken != nil ? "🟢 Active Session (Unsaved)" : "🔴 Not Signed In")
-        let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
-        headerItem.isEnabled = false
-        menu.addItem(headerItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // Saved Accounts Section
-        let sortedKeys = manifest.keys.sorted()
-        if !sortedKeys.isEmpty {
-            for k in sortedKeys {
-                let isActive = (k == activeKey)
-                let item = NSMenuItem(title: "\(isActive ? "✓ " : "  ")\(k)", action: isActive ? nil : #selector(onSwitchAccount(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = k
-                if isActive {
-                    item.state = .on
-                }
-                menu.addItem(item)
-            }
-            menu.addItem(NSMenuItem.separator())
-        }
-
-        // Action: Add New Account (Wizard)
-        let addWizardItem = NSMenuItem(title: "➕ Add New Account (Wizard)...", action: #selector(onAddWizard), keyEquivalent: "a")
-        addWizardItem.target = self
-        menu.addItem(addWizardItem)
-
-        // Action: View Quota & Limits
-        let usageItem = NSMenuItem(title: "📊 View Quotas & Limits...", action: #selector(onViewUsage), keyEquivalent: "u")
-        usageItem.target = self
-        menu.addItem(usageItem)
-
-        // Action: Save Current Account
-        let saveItem = NSMenuItem(title: "💾 Save Current Account...", action: #selector(onSaveAccount), keyEquivalent: "s")
-        saveItem.target = self
-        menu.addItem(saveItem)
-
-        // Action: Open Antigravity
-        let openAppItem = NSMenuItem(title: "🚀 Open Antigravity", action: #selector(onOpenAntigravity), keyEquivalent: "")
-        openAppItem.target = self
-        menu.addItem(openAppItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // Quit
-        let quitItem = NSMenuItem(title: "Quit Menu Bar Switcher", action: #selector(onQuit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        refreshUI()
     }
 
-    @objc func onSwitchAccount(_ sender: NSMenuItem) {
-        guard let account = sender.representedObject as? String else { return }
-        runProcess(["--switch", account])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            self.refreshUI()
-        }
+    @objc private func onAddWizard() {
+        popover.performClose(nil)
+        runAccountAction(["--wizard"])
     }
 
-    @objc func onAddWizard() {
-        runProcess(["--wizard"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            self.refreshUI()
-        }
+    @objc private func onViewUsage() {
+        popover.performClose(nil)
+        fetchAndShowUsage(force: false)
     }
 
-    @objc func onViewUsage() {
-        runProcess(["--usage-gui"])
+    @objc private func onSaveAccount() {
+        runAccountAction(["--save"])
     }
 
-    @objc func onSaveAccount() {
-        runProcess(["--save"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            self.refreshUI()
-        }
+    @objc private func onOpenAntigravity() {
+        popover.performClose(nil)
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Antigravity.app"))
     }
 
-    @objc func onOpenAntigravity() {
-        let task = Process()
-        task.launchPath = "/usr/bin/open"
-        task.arguments = ["/Applications/Antigravity.app"]
-        try? task.run()
-    }
-
-    @objc func onQuit() {
-        NSApplication.shared.terminate(nil)
+    @objc private func onQuit() {
+        NSApp.terminate(nil)
     }
 }
 

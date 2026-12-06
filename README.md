@@ -1,167 +1,126 @@
-<p align="center">
-  <a href="https://devsponsors.github.io">
-    <img src="https://devsponsors.github.io/assets/badges/sponsor.svg" alt="DevSponsors Badge">
-  </a>
-</p>
-
-<!-- DevSponsors Badges -->
-<p align="center">
-  <a href="https://devsponsors.github.io"><img src="https://img.shields.io/badge/DevSponsors-Verified_OSS-6366f1?style=for-the-badge&logo=github" alt="DevSponsors Verified"></a>
-  <a href="https://devsponsors.github.io"><img src="https://img.shields.io/badge/Sponsor-DevSponsors_Hub-emerald?style=for-the-badge&logo=github-sponsors" alt="DevSponsors Sponsor"></a>
-  <a href="https://devsponsors.github.io/mediakit.html"><img src="https://img.shields.io/badge/Infrastructure-DevSponsors_Cloud-ec4899?style=for-the-badge&logo=server" alt="DevSponsors Cloud"></a>
-</p>
-
 <div align="center">
 
-# 🚀 Antigravity Account Switcher
+# 🚀 Antigravity Account Switcher（中文增强版）
 
-**Super-fast, seamless 1-click Google account switcher & live quotas dashboard for Google Antigravity on macOS, Linux, and Windows.**
+**专为 macOS Google Antigravity 打造的原生菜单栏多账号切换与额度监控工具**  
+支持 **Gemini / Claude & GPT** 双组 5 小时与周限额实时环形进度展示、本地快照低风险模式与一键切号。
 
-Developed with ❤️ by **[Rick Sanchez](https://github.com/m4tinbeigi-official)**
-
-[![macOS](https://img.shields.io/badge/Platform-macOS%20(Intel%20%7C%20Apple%20Silicon)-black?logo=apple&style=for-the-badge)](https://apple.com)
-[![Linux](https://img.shields.io/badge/Platform-Linux%20(Ubuntu%20%7C%20Debian%20%7C%20Fedora%20%7C%20Arch)-FCC624?logo=linux&logoColor=black&style=for-the-badge)](https://kernel.org)
-[![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=for-the-badge)](https://microsoft.com)
-[![Website](https://img.shields.io/badge/Website-GitHub%20Pages-0969da?style=for-the-badge)](https://m4tinbeigi-official.github.io/antigravity-account-switcher/)
+[![macOS](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple&style=for-the-badge)](https://apple.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
-[![GitHub Star](https://img.shields.io/badge/Support-Give%20a%20⭐%20Star-yellow.svg?style=for-the-badge)](https://github.com/m4tinbeigi-official/antigravity-account-switcher)
-
-[🌐 Live Website & Docs](https://m4tinbeigi-official.github.io/antigravity-account-switcher/) • [English](#-english) • [فارسی](#-فارسی)
-
-<br/>
-
-<img src="assets/promo_banner.jpg" alt="Antigravity Account Switcher Banner" width="820" style="border-radius: 16px; box-shadow: 0 12px 36px rgba(0,0,0,0.6);" />
-
-<br/><br/>
-
-### 📸 Application Interface & Live Quotas Dashboard
-<p align="center">
-  <img src="assets/dashboard_preview.png" alt="Antigravity Live Dual Quotas Dashboard" width="440" style="border-radius: 14px; box-shadow: 0 12px 36px rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.15); margin: 6px;" />
-  <img src="assets/screenshot.png" alt="Antigravity Account Switcher Interface" width="440" style="border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.15); margin: 6px;" />
-</p>
+[![Upstream](https://img.shields.io/badge/Based_on-m4tinbeigi--official-0969da?style=for-the-badge&logo=github)](https://github.com/m4tinbeigi-official/antigravity-account-switcher)
 
 </div>
 
 ---
 
-## 👨‍💻 Creator & Author
-- **Author**: Rick Sanchez
-- **GitHub Profile**: [@m4tinbeigi-official](https://github.com/m4tinbeigi-official)
-- **Repository**: [github.com/m4tinbeigi-official/antigravity-account-switcher](https://github.com/m4tinbeigi-official/antigravity-account-switcher)
+## 🙏 鸣谢 / Acknowledgements
 
-⭐ **If you find this tool helpful, please star the repository to support further open-source development!**
+本项目基于 **[Matin Beigi / Rick Sanchez (`@m4tinbeigi-official`)](https://github.com/m4tinbeigi-official)** 开源的 **[antigravity-account-switcher](https://github.com/m4tinbeigi-official/antigravity-account-switcher)**（MIT License）进行二次开发与中文增强。
 
----
+- 衷心感谢原作者提供了扎实的多平台钥匙串读写、桌面切换器与 macOS 菜单栏基础框架！如果这个工具对你有帮助，也欢迎前往 **[原仓库](https://github.com/m4tinbeigi-official/antigravity-account-switcher)** 点一个 ⭐ Star 支持原作者。
+- 感谢 **[`aqua5230/usage`](https://github.com/aqua5230/usage)** 提供的开源思路参考（通过官方 `agy -p /usage --output-format json` 获取完整分组与 Gemini 周限额）。
 
-## 🇬🇧 English
-
-> 🚀 **v1.2.0 Update**: Added official Linux desktop & CLI support (FreeDesktop Secret Service integration via `secret-tool`, `.desktop` application menu launcher, and cross-platform IDE extension), plus full compatibility with **Antigravity 2.26+** (Gemini 3.5 Flash Lite, Gemini 3.8 Tiered, Gemini 3.1 Flash Image, Claude 4.6 Sonnet/Opus Thinking, and GPT-OSS 120B).
-
-### Overview
-Switching between multiple Gmail / Google accounts on **Google Antigravity** can be frustrating because session tokens are securely protected inside **macOS Keychain**, **Linux Secret Service**, or **Windows Credential Manager** (`service: "gemini"`, `account: "antigravity"`).
-
-**Antigravity Account Switcher** is an ultra-fast, native cross-platform utility (GUI & CLI) that communicates directly with native credential managers to store, manage, and switch your Google Antigravity identities in under 3 seconds. Fully compatible with **Antigravity 2.26+** (Gemini 3.5, Gemini 3.8 tiered, Claude 4.6, GPT-OSS 120B).
-
-### ✨ Features
-- ⚡️ **Instant 1-Click Switching**: Seamlessly swap between work, personal, or dev accounts.
-- 🐧 **Full Linux Desktop & CLI Support**: Direct integration with FreeDesktop Secret Service (`secret-tool` / libsecret), `.desktop` app launcher, and terminal CLI.
-- 🖥 **macOS Menu Bar Applet**: Sleek, compact 1-click status bar item next to system clock for instant switching and quota viewing.
-- 🧩 **Antigravity IDE Status Bar Integration**: QuickPick account switcher and limit viewer built right into the code editor's status bar across macOS, Linux, and Windows.
-- 📊 **Dual Quota Monitoring (Daily & Weekly)**: Separate live tracking for Gemini daily rolling limits & Claude 4.6 / GPT-OSS weekly limits with live ticking countdowns.
-- 🧙‍♂️ **Guided Add Account Wizard**: Interactive step-by-step sign-in flow that detects and saves new accounts automatically without CLI commands.
-- 🚀 **Parallel Sub-Second Engine**: Parallel thread querying with smart local caching for instant dashboard opening.
-- 🍏 **Universal macOS Support**: Native Universal 2 binary for **Apple Silicon (M1/M2/M3/M4)** and **Intel (x86_64)** with tactile sound effects and high-res icon.
-- 🪟 **Native Windows 10 & 11 Support**: Direct integration with Windows Credential Manager (`advapi32.dll`) via PowerShell and WinForms UI.
-- 🔒 **Zero Data Transmission**: Everything runs 100% locally on your machine. Tokens never leave your local credential store.
-- 💻 **Spotlight, App Menus & CLI**: Run from `/Applications`, Linux desktop launcher, Desktop, Spotlight (`Cmd+Space`), or terminal via `agy-switch`.
-- 🔄 **Safe Auto-Restart**: Cleanly terminates background language servers and restarts Antigravity with the selected account applied.
+> This repository is an enhanced Chinese fork based on [`m4tinbeigi-official/antigravity-account-switcher`](https://github.com/m4tinbeigi-official/antigravity-account-switcher) by **Matin Beigi / Rick Sanchez (`@m4tinbeigi-official`)**, licensed under the [MIT License](LICENSE). All original copyright notices are preserved in [LICENSE](LICENSE).
 
 ---
 
-### 📦 Installation & Setup
+## ✨ 中文增强版新增与优化
 
-#### 🍏 macOS (Apple Silicon & Intel)
+在原版功能基础上，针对 **macOS + Antigravity Desktop 2.x** 做了以下重点增强：
+
+- 🇨🇳 **全中文界面**：菜单栏弹窗、桌面切换器、添加账号向导、系统通知与原生详情窗口全面汉化。
+- 🎨 **全新原生深色菜单栏弹窗（`NSPopover`）**：
+  - 点击顶部菜单栏图标即刻弹出（先读缓存秒开，再按需后台刷新）。
+  - **每个账号独立卡片，清晰展示双组四项额度**：
+    - `Gemini`：`5h` 剩余百分比 + 圆形进度环 + 重置倒计时 ｜ `周` 剩余百分比 + 圆形进度环 + 重置倒计时
+    - `Claude`：`5h` 剩余百分比 + 圆形进度环 + 重置倒计时 ｜ `周` 剩余百分比 + 圆形进度环 + 重置倒计时
+  - 支持悬停查看完整邮箱与四项具体重置时间点；**点击弹窗外部任意区域、切换应用或按 `Esc` 自动收起**。
+  - **自定义原生矢量菜单栏图标**：Antigravity 弧形「A」标志 + 外圈动态 5 小时剩余额度圆环（`isTemplate` 模板模式，自动适配浅色/深色菜单栏）。
+- 📊 **精准四项额度采集（接入官方 `agy` CLI）**：
+  - 当前登录账号优先调用官方 `agy -p /usage --output-format json`（**0 token 消耗、不触发模型调用**），完整读取 **Gemini 5h / Gemini 周 / Claude 5h / Claude 周**，与 Antigravity 官方「使用量」面板一致。
+  - HTTP 降级路径接入 `v1internal:retrieveUserQuotaSummary`，修复原版将 Claude 5h 误标为周限额的问题。
+- 🛡️ **低风险模式（默认开启）**：
+  - **平时打开弹窗自动刷新**：仅查询**当前正在登录的 1 个账号**；其他未登录账号 **0 网络请求**，避免同 IP 下频繁多号轮询触发风控。
+  - **退出/切号前自动抓拍快照**：保留非活跃账号离开时的四项额度快照，并根据 `reset_iso` 在**本地自动递减倒计时**；超过重置时间点后自动推算为 `100% 剩余 · 已重置`。
+  - **手动点「🔄 刷新」**：即使勾选了低风险模式，手动点击刷新按钮仍会执行一次强制全量实时查询（且不改变低风险开关状态）。
+- 🪟 **独立原生 `WKWebView` 详情窗口**：点击「📊 详情」直接弹出独立深色 macOS 窗口，不再跳转占用 Safari / Chrome 标签页，内置刷新按钮可实时重新拉取。
+- 🔧 **稳定性与兼容性修复**：
+  - 修复 macOS Python 环境缺少系统根证书导致的 `SSL: CERTIFICATE_VERIFY_FAILED` 问题（显式加载 `/etc/ssl/cert.pem`）。
+  - 优化代理环境下的并发度与 TLS 握手自动重试。
+  - 修复 Antigravity 自动续期 Keychain `access_token` 后识别出重复「当前账号」的问题（改为结合 `refresh_token` 与 `id_token_email` 精准匹配）。
+  - 切号前自动同步旧号新 Token、对目标账号过期 Token 预先续期，并加入防重入锁、优雅退出重启与 20 秒后台保活看门狗。
+
+---
+
+## 📦 安装方法（macOS）
+
+### 环境要求
+- macOS（Apple Silicon `arm64` / Intel `x86_64`）
+- Python 3
+- Xcode Command Line Tools（提供 `swiftc`，用于编译原生菜单栏应用）
+- 已安装 **Google Antigravity**（建议同时安装 `agy` CLI 以获取完整 Gemini 周限额）
+
+### 一键安装
 ```bash
-git clone https://github.com/m4tinbeigi-official/antigravity-account-switcher.git
-cd antigravity-account-switcher
+git clone https://github.com/congge114/antigravity-switcher-cn.git
+cd antigravity-switcher-cn
 ./install.sh
 ```
-*Creates `AntigravitySwitcher.app` in `/Applications` and `~/Desktop`, and registers `agy-switch` in your terminal PATH.*
 
-#### 🐧 Linux (Ubuntu, Debian, Fedora, Arch)
+安装脚本会自动完成：
+1. 编译并安装 `/Applications/AntigravitySwitcher.app`（及桌面快捷方式 `~/Desktop/AntigravitySwitcher.app`）
+2. 编译并启动原生菜单栏应用 `/Applications/AntigravityMenuBar.app`
+3. 注册命令行快捷指令 `agy-switch`（位于 `/opt/homebrew/bin`、`/usr/local/bin` 或 `~/.local/bin`）
+
+> 如需查看 Linux / Windows 原始脚本用法，可直接使用仓库中的 `install.sh`、`AntigravitySwitcher.sh`、`install.bat` 与 `switcher_windows.ps1`。
+
+---
+
+## 🎮 使用说明
+
+### 1. 顶部菜单栏（推荐）
+- **左键点击**顶部菜单栏图标：打开多账号额度弹窗。
+  - 点击非当前账号卡片即可直接切换账号。
+  - 勾选/取消 **「低风险」**：控制平时自动刷新是否仅查当前账号（配置保存于 `~/.gemini/accounts/settings.json`）。
+  - 点击 **「🔄 刷新」**：跳过 45 秒缓存，执行一次全量实时刷新。
+  - 底部快捷按钮：`➕ 添加账号` / `💾 保存当前` / `📊 详情` / `🚀 打开` / `退出`。
+- **右键点击**顶部菜单栏图标：快速退出菜单栏应用。
+
+> **关于非活跃账号的 `Gemini 周限额`**：Google 的直接 HTTP 接口目前仅返回 `Claude/GPT` 的周限额与 `Gemini 5h`，不返回 `Gemini 周限额`。只需切到某个账号登录过一次，工具就会自动通过官方 `agy -p /usage` 记录该号的 `Gemini 周限额` 快照并持续在本地保留与倒计时。
+
+### 2. 命令行模式（CLI）
 ```bash
-git clone https://github.com/m4tinbeigi-official/antigravity-account-switcher.git
-cd antigravity-account-switcher
-./install.sh
-```
-*Installs `agy-switch` CLI, registers `.desktop` application menu launcher, and activates Antigravity IDE Status Bar Extension.*
-> **Prerequisites:** Ensure `libsecret-tools` (Ubuntu/Debian) or `libsecret` (Fedora/Arch) is installed. Install `zenity` if you want desktop popup dialogs.
-
-#### 🪟 Windows (10 & 11)
-```powershell
-git clone https://github.com/m4tinbeigi-official/antigravity-account-switcher.git
-cd antigravity-account-switcher
-.\install.bat
-```
-*Creates `AntigravitySwitcher.bat` on your Desktop.*
-
----
-
-### 🎮 Usage
-
-#### GUI Mode
-- **macOS**: Open **`AntigravitySwitcher.app`** from Applications, Desktop, or Spotlight (`Cmd+Space`). Select **`📊 View Usage & Limits (Claude Style)`**.
-- **Linux**: Open **`Antigravity Account Switcher`** from your desktop app menu or run `antigravity-switcher`.
-- **Windows**: Double-click **`AntigravitySwitcher.bat`** on your Desktop.
-
-#### CLI Mode
-```bash
-# macOS & Linux terminal:
-agy-switch --usage            # 📊 Display live quota in Claude Code style
-agy-switch --usage-gui        # 🖥 Open standalone Claude usage desktop window
-agy-switch --list             # List saved accounts
-agy-switch --switch user@gmail.com
-agy-switch --save
-agy-switch --logout
-agy-switch --about
-
-# Windows PowerShell:
-powershell -File .\switcher_windows.ps1 -Usage   # 📊 Display live quota in Claude Code style
-powershell -File .\switcher_windows.ps1 -List
-powershell -File .\switcher_windows.ps1 -Switch user@gmail.com
-powershell -File .\switcher_windows.ps1 -Save
-powershell -File .\switcher_windows.ps1 -Logout
-powershell -File .\switcher_windows.ps1 -About
+agy-switch --usage                 # 终端查看当前账号额度
+agy-switch --usage-gui             # 打开原生 WKWebView 详情窗口
+agy-switch --usage-json            # 输出多账号额度 JSON（遵守低风险设置）
+agy-switch --usage-json --force    # 跳过 45 秒缓存刷新
+agy-switch --usage-json --force --all  # 低风险模式下强制单次全量查询
+agy-switch --set-low-risk on       # 开启低风险模式（on/off/true/false）
+agy-switch --list                  # 列出已保存账号
+agy-switch --switch user@gmail.com # 切换到指定账号
+agy-switch --save                  # 保存当前已登录账号
+agy-switch --wizard                # 运行交互式添加新账号向导
+agy-switch --about                 # 查看关于信息与原作者仓库
 ```
 
 ---
 
-## 🇮🇷 فارسی
+## 🔒 隐私与数据安全
 
-> 🚀 **بروزرسانی نسخه ۱.۲.۰**: اضافه شدن پشتیبانی رسمی از لینوکس (اتصال نیتیو به FreeDesktop Secret Service با `secret-tool`، لانچر دسکتاپ و ابزار ترمینال) به همراه سازگاری کامل با آخرین نسخه آنتی‌گراویتی (**Antigravity 2.26+**) و مدل‌های جدید Gemini 3.5، Gemini 3.8 Tiered، Claude 4.6 و GPT-OSS 120B.
-
-### درباره سازنده
-این ابزار توسط **[ریک سانچز (Rick Sanchez)](https://github.com/m4tinbeigi-official)** برای جامعه توسعه‌دهندگان و کاربران Google Antigravity به صورت کاملاً آزاد و متن‌باز (Open Source) توسعه داده شده است.
-اگر این ابزار براتون کاربردی بود، لطفاً با **[دادن ستاره (Star ⭐) در گیت‌هاب](https://github.com/m4tinbeigi-official/antigravity-account-switcher)** از این پروژه حمایت کنید!
-
-### معرفی
-تغییر اکانت‌های گوگل در نرم‌افزار **Google Antigravity** به دلیل ذخیره‌سازی رمزنگاری‌شده در **macOS Keychain**، **سرویس Secret Service لینوکس** و **Windows Credential Manager** پیچیده است.
-
-**Antigravity Account Switcher** ابزاری کاملاً نیتیو و سبک برای **مک، لینوکس و ویندوز** است که مستقیماً با مدیریت اعتبار سیستم‌عامل ارتباط برقرار کرده و امکان جابه‌جایی سریع بین بی‌شمار اکانت گوگل را تنها با **یک کلیک** فراهم می‌سازد. کاملاً سازگار با آخرین نسخه‌های آنتی‌گراویتی (Antigravity 2.26+) و مدل‌های جدید Gemini 3.5، Gemini 3.8، Claude 4.6 و GPT-OSS 120B.
-
-### 🌟 ویژگی‌های کلیدی
-- ⚡️ **سوئیچ زیر ۳ ثانیه**: جابه‌جایی آنی بین اکانت‌های کاری و شخصی بدون نیاز به لاگین مجدد.
-- 🐧 **پشتیبانی کامل از لینوکس**: یکپارچه‌سازی با FreeDesktop Secret Service (`secret-tool`)، لانچر دسکتاپ و ابزار خط فرمان.
-- 🖥 **آیکون نیتیو Menu Bar مک**: آیکون اختصاصی و کم‌حجم در نوار بالای مک کنار ساعت برای دسترسی سریع به تمام امکانات.
-- 🧩 **اکستنشن ادیتور Antigravity IDE**: دسترسی مستقیم از نوار وضعیت پایین ادیتور (Status Bar) در تمامی سیستم‌عامل‌ها.
-- 📊 **تفکیک سهمیه روزانه و هفتگی**: رهگیری مجزای سهمیه روزانه مدل‌های Gemini و سهمیه هفتگی مدل‌های Claude 4.6 و GPT-OSS با تایمر معکوس زنده.
-- 🧙‍♂️ **ویزارد هوشمند افزودن اکانت**: هدایت مرحله‌به‌مرحله برای ورود به جیمیل جدید و ذخیره خودکار بدون تایپ دستور در ترمینال.
-- 🚀 **سرعت فوق‌العاده با کش محلی**: بارگذاری موازی و کش هوشمند برای باز شدن آنی در کسری از ثانیه.
-- 🍏 **مک‌های سیلیکون و اینتل**: باینری دوگانه Universal 2 برای چیپ‌های سری M اپل و اینتل به همراه افکت صوتی و آیکون HD.
-- 🪟 **ویندوز ۱۰ و ۱۱**: پیاده‌سازی نیتیو با PowerShell و WinForms با اتصال به `advapi32.dll` بدون نیاز به نصب پیش‌نیاز.
-- 🔒 **امنیت ۱۰۰٪ آفلاین**: هیچ اطلاعاتی به هیچ سروری ارسال نمی‌شود؛ تمام داده‌ها به صورت امن در سیستم خودتان ذخیره می‌شوند.
+- **100% 本地运行，无任何第三方服务器与遥测**。
+- 所有账号凭据、缓存与设置均仅保存在你的本机 `~/.gemini/accounts/` 目录及系统钥匙串中（`.gitignore` 已忽略 `*.token`、`manifest.json`、`usage_cache.json` 等敏感文件，**请勿手动提交个人凭据**）。
+- 请求仅发往 Google 官方认证/额度接口或本机 `agy` CLI。
 
 ---
 
-### 📄 License
-This project is licensed under the [MIT License](LICENSE).
+## ⚠️ 风险提示（重要）
+
+- 本工具仅供学习交流与个人多账号额度查看使用。
+- **频繁在同一设备 / 同一 IP 下轮换多个 Google 账号以规避配额限制，可能违反 Google 服务条款并触发账号风控/禁用**。
+- 强烈建议保持开启 **「低风险」** 模式，减少不必要的全量刷新与高频切号，妥善保护主力 Google 账号。
+
+---
+
+## 📄 开源协议 / License
+
+本项目沿用原仓库的 **[MIT License](LICENSE)** 开源协议，保留原作者 **Matin Beigi (`@m4tinbeigi-official`)** 的全部版权声明。

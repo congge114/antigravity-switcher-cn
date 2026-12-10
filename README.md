@@ -2,10 +2,11 @@
 
 # 🚀 Antigravity Account Switcher（中文增强版）
 
-**专为 macOS Google Antigravity 打造的原生菜单栏多账号切换与额度监控工具**  
-支持 **Gemini / Claude & GPT** 双组 5 小时与周限额实时环形进度展示、本地快照低风险模式与一键切号。
+**专为 macOS / Windows Google Antigravity 打造的原生菜单栏与系统托盘多账号切换 & 额度监控工具**  
+支持 **Gemini / Claude & GPT** 双组 5 小时与周限额实时环形进度展示、每分钟自动刷新、低风险模式与一键极速切号。
 
 [![macOS](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple&style=for-the-badge)](https://apple.com)
+[![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(Zero--Dep%20Tray)-0078D6?logo=windows&style=for-the-badge)](https://github.com/congge114/antigravity-switcher-cn/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![Upstream](https://img.shields.io/badge/Based_on-m4tinbeigi--official-0969da?style=for-the-badge&logo=github)](https://github.com/m4tinbeigi-official/antigravity-account-switcher)
 
@@ -26,7 +27,7 @@
 
 ## ✨ 中文增强版新增与优化
 
-在原版功能基础上，针对 **macOS + Antigravity Desktop 2.x** 做了以下重点增强：
+在原版功能基础上，针对 **macOS & Windows 10/11 + Antigravity Desktop 2.x** 做了以下重点增强：
 
 - 🇨🇳 **全中文界面**：菜单栏弹窗、桌面切换器、添加账号向导、系统通知与原生详情窗口全面汉化。
 - 🎨 **全新原生深色菜单栏弹窗（`NSPopover`）**：
@@ -75,7 +76,27 @@ cd antigravity-switcher-cn
 2. 编译并启动原生菜单栏应用 `/Applications/AntigravityMenuBar.app`
 3. 注册命令行快捷指令 `agy-switch`（位于 `/opt/homebrew/bin`、`/usr/local/bin` 或 `~/.local/bin`）
 
-> 如需查看 Linux / Windows 原始脚本用法，可直接使用仓库中的 `install.sh`、`AntigravitySwitcher.sh`、`install.bat` 与 `switcher_windows.ps1`。
+> 如需查看 Linux 原始脚本用法，可直接使用仓库中的 `install.sh` 与 `AntigravitySwitcher.sh`。
+
+---
+
+## 🪟 安装方法（Windows 10 / 11 原生系统托盘版）
+
+Windows 版采用**零依赖纯 C# 原生托盘单文件（`AntigravityTray.exe`，~200KB）**，与 macOS 菜单栏版功能 1:1 对标：
+- 无需安装 Python、Node.js 或 .NET SDK，无需管理员权限。
+- 直接通过 Win32 `advapi32.dll` 读写 Windows 凭据管理器（精准适配 `gemini:antigravity` UTF-8 凭据格式，并自动兼容保留 Agy Powertools 的 `--remote-debugging-port=0` 启动参数）。
+- 任务栏右下角动态矢量进度环图标（自适应浅色/深色任务栏）+ 暗黑圆角弹出面板 + 四项彩色圆环 + 每分钟自动刷新 + 低风险模式 + 右键一键「开机自启」。
+
+### 方式一：直接下载预编译单文件（最简单）
+前往 **[Releases](https://github.com/congge114/antigravity-switcher-cn/releases)** 页面下载最新的 **`AntigravityTray.exe`**，双击即可在任务栏右下角托盘运行。
+
+### 方式二：源码零依赖一键编译安装
+```bat
+git clone https://github.com/congge114/antigravity-switcher-cn.git
+cd antigravity-switcher-cn
+install.bat
+```
+`install.bat` 会自动调用 Windows 10/11 系统自带的 `.NET Framework 4.x csc.exe` 编译生成 `AntigravityTray.exe`，安装到 `%LOCALAPPDATA%\AntigravitySwitcherCN\` 并创建桌面/开始菜单快捷方式，随后直接启动托盘应用。
 
 ---
 

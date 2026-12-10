@@ -1,0 +1,66 @@
+name: Build & Test Windows Tray App
+
+on:
+  push:
+    paths:
+      - 'windows-app/**'
+      - 'install.bat'
+      - 'AntigravitySwitcher.bat'
+      - 'switcher_core.py'
+      - '.github/workflows/windows-build.yml'
+  pull_request:
+    paths:
+      - 'windows-app/**'
+      - 'install.bat'
+      - 'AntigravitySwitcher.bat'
+      - 'switcher_core.py'
+      - '.github/workflows/windows-build.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build AntigravityTray.exe with built-in .NET Framework 4.x csc.exe & run self-test
+        shell: pwsh
+        run: |
+          & .\windows-app\build_windows.ps1 -RunSelfTest
+
+      - name: Verify switcher_core.py syntax & Windows ctypes WinCred round-trip
+        shell: pwsh
+        run: |
+          python -m py_compile switcher_core.py
+          python -c @"
+          import base64, switcher_core as sc
+          target = 'antigravity-switcher-cn-ci-selftest'
+          payload = 'go-keyring-base64:' + base64.b64encode(b'{"token":{"access_token":"demo"}}').decode('ascii')
+          ok, err = sc._win32_cred_write(target, 'antigravity', payload)
+          assert ok, f'write failed: {err}'
+          got = sc._win32_cred_read(target)
+          assert got == payload, f'roundtrip mismatch: {got!r}'
+          assert sc._win32_cred_delete(target), 'delete failed'
+          assert sc._win32_cred_read(target) is None, 'still present after delete'
+          print('switcher_core.py Windows ctypes WinCred round-trip PASS')
+          "@
+
+      - name: Upload AntigravityTray.exe build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityTray-windows
+          path: windows-app/AntigravityTray.exe
+          if-no-files-found: error
+
+      - name: Attach AntigravityTray.exe to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" windows-app/AntigravityTray.exe --clobber

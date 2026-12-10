@@ -58,7 +58,10 @@ def get_arch_label():
 
 def run_cmd(cmd, input_text=None):
     """Run a shell command safely."""
-    res = subprocess.run(cmd, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    kwargs = {}
+    if IS_WINDOWS:
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    res = subprocess.run(cmd, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
     return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 def play_sound(sound_name="Hero"):
@@ -352,9 +355,27 @@ def set_compatibility_quotas(usage):
         usage['weekly'] = min(weekly, key=lambda quota: (quota['remaining_pct'], not quota.get('reset_iso')))
 
 def find_agy_bin():
-    found = shutil.which('agy')
-    if found:
-        return found
+    for name in (('agy.exe', 'agy.cmd', 'agy') if IS_WINDOWS else ('agy',)):
+        found = shutil.which(name)
+        if found:
+            return found
+    if IS_WINDOWS:
+        local_app = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~\\AppData\\Local')
+        roam_app = os.environ.get('APPDATA') or os.path.expanduser('~\\AppData\\Roaming')
+        candidates = (
+            os.path.expanduser('~\\.local\\bin\\agy.exe'),
+            os.path.expanduser('~\\.local\\bin\\agy.cmd'),
+            os.path.expanduser('~\\.gemini\\bin\\agy.exe'),
+            os.path.expanduser('~\\.gemini\\bin\\agy.cmd'),
+            os.path.join(local_app, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+            os.path.join(local_app, 'Programs', 'antigravity', 'bin', 'agy.cmd'),
+            os.path.join(roam_app, 'Antigravity', 'bin', 'agy.cmd'),
+            os.path.join(roam_app, 'Antigravity', 'bin', 'agy.exe'),
+        )
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return None
     for location in ('~/.local/bin/agy', '~/.gemini/bin/agy', '/opt/homebrew/bin/agy', '/usr/local/bin/agy'):
         path = os.path.expanduser(location)
         if os.path.isfile(path) and os.access(path, os.X_OK):
@@ -366,9 +387,16 @@ def fetch_active_usage_via_cli(known_email=None):
     if not agy_bin:
         return None
     try:
+        probe_log = os.path.join(tempfile.gettempdir(), 'agy_usage_probe.log')
+        cmd = [agy_bin, '-p', '/usage', '--output-format', 'json', '--log-file', probe_log]
+        kwargs = {}
+        if IS_WINDOWS:
+            if agy_bin.lower().endswith(('.cmd', '.bat')):
+                cmd = [os.environ.get('ComSpec', 'cmd.exe'), '/d', '/c', *cmd]
+            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
         result = subprocess.run(
-            [agy_bin, '-p', '/usage', '--output-format', 'json', '--log-file', '/tmp/agy_usage_probe.log'],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True,
+            cmd,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True, **kwargs
         )
         data = json.loads(result.stdout)['command']['data']
         candidates = grouped_quota_candidates(
@@ -1470,6 +1498,109 @@ def open_claude_usage_window(target_key=None, force_refresh=False, open_browser=
         open_url(dashboard_path)
     return dashboard_path
 
+def _win32_cred_api():
+    """Return configured advapi32 CredReadW/CredWriteW/CredDeleteW/CredFree bindings (Windows only)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class CREDENTIALW(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+            ("TargetName", wintypes.LPWSTR),
+            ("Comment", wintypes.LPWSTR),
+            ("LastWritten", FILETIME),
+            ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+            ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR),
+            ("UserName", wintypes.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    advapi32.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+    advapi32.CredReadW.restype = wintypes.BOOL
+    advapi32.CredWriteW.argtypes = [ctypes.POINTER(CREDENTIALW), wintypes.DWORD]
+    advapi32.CredWriteW.restype = wintypes.BOOL
+    advapi32.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    advapi32.CredDeleteW.restype = wintypes.BOOL
+    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+    advapi32.CredFree.restype = None
+    return ctypes, advapi32, CREDENTIALW
+
+def _win32_cred_read(target):
+    if not IS_WINDOWS:
+        return None
+    try:
+        ctypes, advapi32, CREDENTIALW = _win32_cred_api()
+        ptr = ctypes.POINTER(CREDENTIALW)()
+        if not advapi32.CredReadW(target, 1, 0, ctypes.byref(ptr)):
+            return None
+        try:
+            cred = ptr.contents
+            size = int(cred.CredentialBlobSize)
+            if size <= 0 or not cred.CredentialBlob:
+                return None
+            raw = bytes(ctypes.string_at(cred.CredentialBlob, size))
+            try:
+                text = raw.decode('utf-8')
+                if text.startswith('go-keyring-base64:'):
+                    return text
+            except UnicodeDecodeError:
+                pass
+            try:
+                text16 = raw.decode('utf-16-le').rstrip('\x00')
+                if text16.startswith('go-keyring-base64:'):
+                    return text16
+            except UnicodeDecodeError:
+                pass
+            return raw.decode('utf-8', errors='ignore').strip() or None
+        finally:
+            advapi32.CredFree(ptr)
+    except Exception:
+        return None
+
+def _win32_cred_write(target, username, secret):
+    if not IS_WINDOWS:
+        return False, "Not Windows"
+    try:
+        ctypes, advapi32, CREDENTIALW = _win32_cred_api()
+        data = secret.encode('utf-8')
+        buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        cred = CREDENTIALW()
+        cred.Flags = 0
+        cred.Type = 1
+        cred.TargetName = target
+        cred.Comment = None
+        cred.CredentialBlobSize = len(data)
+        cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+        cred.Persist = 2
+        cred.AttributeCount = 0
+        cred.Attributes = None
+        cred.TargetAlias = None
+        cred.UserName = username
+        if not advapi32.CredWriteW(ctypes.byref(cred), 0):
+            return False, f"CredWriteW error {ctypes.get_last_error()}"
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+def _win32_cred_delete(target):
+    if not IS_WINDOWS:
+        return False
+    try:
+        ctypes, advapi32, _ = _win32_cred_api()
+        if advapi32.CredDeleteW(target, 1, 0):
+            return True
+        return ctypes.get_last_error() == 1168
+    except Exception:
+        return False
+
 def get_current_keychain_token():
     """Retrieve raw base64 Go-keyring string from OS credential store."""
     if IS_MACOS:
@@ -1492,6 +1623,10 @@ def get_current_keychain_token():
             pass
         return None
     elif IS_WINDOWS:
+        for target in ('gemini:antigravity', 'gemini'):
+            tok = _win32_cred_read(target)
+            if tok and tok.startswith('go-keyring-base64:'):
+                return tok
         try:
             import importlib
             keyring = importlib.import_module('keyring')
@@ -1521,13 +1656,16 @@ def set_keychain_token(token):
         except Exception as e:
             return False, str(e)
     elif IS_WINDOWS:
+        ok, err = _win32_cred_write('gemini:antigravity', 'antigravity', token)
+        if ok:
+            return True, ""
         try:
             import importlib
             keyring = importlib.import_module('keyring')
             keyring.set_password('gemini', 'antigravity', token)
             return True, ""
         except Exception as e:
-            return False, str(e)
+            return False, f"{err}; keyring fallback failed: {e}"
     return False, "Unsupported OS credential backend"
 
 def delete_keychain_token():
@@ -1549,14 +1687,9 @@ def delete_keychain_token():
             pass
         return False
     elif IS_WINDOWS:
-        try:
-            import importlib
-            keyring = importlib.import_module('keyring')
-            keyring.delete_password('gemini', 'antigravity')
-            return True
-        except Exception:
-            pass
-        return False
+        ok1 = _win32_cred_delete('gemini:antigravity')
+        ok2 = _win32_cred_delete('gemini')
+        return ok1 or ok2
     return False
 
 def extract_email_from_token(token_str):
@@ -1661,6 +1794,21 @@ def get_antigravity_app_path():
             if w:
                 return w
         return "antigravity"
+    elif IS_WINDOWS:
+        local_app = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~\\AppData\\Local')
+        prog_files = os.environ.get('ProgramFiles') or 'C:\\Program Files'
+        prog_x86 = os.environ.get('ProgramFiles(x86)') or 'C:\\Program Files (x86)'
+        candidates = [
+            os.path.join(local_app, 'Programs', 'antigravity', 'Antigravity.exe'),
+            os.path.join(local_app, 'Programs', 'Antigravity', 'Antigravity.exe'),
+            os.path.join(prog_files, 'Antigravity', 'Antigravity.exe'),
+            os.path.join(prog_files, 'antigravity', 'Antigravity.exe'),
+            os.path.join(prog_x86, 'Antigravity', 'Antigravity.exe'),
+        ]
+        for p in candidates:
+            if os.path.isfile(p):
+                return p
+        return candidates[0]
     return "Antigravity"
 
 def _macos_pids_matching(prefixes):
@@ -1873,6 +2021,9 @@ def _sync_antigravity_onboarding_email(email):
         storage_path = os.path.expanduser('~/Library/Application Support/Antigravity/app_storage.json')
     elif IS_LINUX:
         storage_path = os.path.expanduser('~/.config/Antigravity/app_storage.json')
+    elif IS_WINDOWS:
+        roam_app = os.environ.get('APPDATA') or os.path.expanduser('~\\AppData\\Roaming')
+        storage_path = os.path.join(roam_app, 'Antigravity', 'app_storage.json')
     else:
         return
     try:
@@ -1961,6 +2112,38 @@ def _launch_antigravity_macos(app_path, launch_args=None):
     _append_switch_log("initial launch not detected, retrying open -a")
     run_cmd(cmd)
 
+def _quit_antigravity_windows():
+    """Gracefully close Antigravity.exe and language_server on Windows before mutating credentials."""
+    run_cmd(['taskkill', '/IM', 'Antigravity.exe'])
+    deadline = time.monotonic() + 3.5
+    while time.monotonic() < deadline:
+        code, out, _ = run_cmd(['tasklist', '/FI', 'IMAGENAME eq Antigravity.exe', '/NH'])
+        if code != 0 or 'Antigravity.exe' not in out:
+            break
+        time.sleep(0.1)
+    run_cmd(['taskkill', '/F', '/IM', 'Antigravity.exe'])
+    run_cmd(['taskkill', '/F', '/IM', 'language_server.exe'])
+    run_cmd(['taskkill', '/F', '/IM', 'language_server_windows_x64.exe'])
+    time.sleep(0.3)
+
+def _launch_antigravity_windows(app_path, launch_args=None):
+    launch_args = list(launch_args or [])
+    if not any(a == '--remote-debugging-port' or a.startswith('--remote-debugging-port=') for a in launch_args):
+        if _should_add_powertools_debug_port():
+            launch_args.append('--remote-debugging-port=0')
+    if app_path and os.path.isfile(app_path):
+        flags = getattr(subprocess, 'DETACHED_PROCESS', 0x00000008) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
+        try:
+            subprocess.Popen(
+                [app_path, *launch_args],
+                cwd=os.path.dirname(app_path),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        except OSError:
+            pass
+
 def restart_antigravity():
     """Gracefully quit Antigravity so locks/helpers clear, then relaunch reliably."""
     if IS_MACOS:
@@ -1968,6 +2151,11 @@ def restart_antigravity():
         launch_args = _capture_antigravity_launch_args(app_path)
         _quit_antigravity_macos(app_path)
         _launch_antigravity_macos(app_path, launch_args=launch_args)
+    elif IS_WINDOWS:
+        app_path = get_antigravity_app_path()
+        launch_args = ['--remote-debugging-port=0'] if _should_add_powertools_debug_port() else []
+        _quit_antigravity_windows()
+        _launch_antigravity_windows(app_path, launch_args=launch_args)
     elif IS_LINUX:
         extra_args = ['--remote-debugging-port=0'] if _should_add_powertools_debug_port() else []
         run_cmd(['pkill', '-9', '-f', "language_server"])
@@ -2020,6 +2208,7 @@ def switch_to_account(account_key):
         # Overlap outgoing fast HTTP snapshot (never slow CLI!) and target token pre-refresh
         # with Antigravity shutdown so clicking an account starts closing Antigravity immediately.
         macos_app_path = get_antigravity_app_path() if IS_MACOS else None
+        win_app_path = get_antigravity_app_path() if IS_WINDOWS else None
         macos_launch_args = []
         with ThreadPoolExecutor(max_workers=2) as pool:
             snapshot_future = pool.submit(
@@ -2031,6 +2220,8 @@ def switch_to_account(account_key):
                 macos_launch_args = _capture_antigravity_launch_args(macos_app_path)
                 _append_switch_log(f"captured launch_args={macos_launch_args}")
                 _quit_antigravity_macos(macos_app_path)
+            elif IS_WINDOWS:
+                _quit_antigravity_windows()
 
             try:
                 snapshot_future.result(timeout=1.5)
@@ -2081,6 +2272,8 @@ def switch_to_account(account_key):
         # Launch Antigravity with the swapped credentials and preserved launch flags
         if IS_MACOS:
             _launch_antigravity_macos(macos_app_path, launch_args=macos_launch_args)
+        elif IS_WINDOWS:
+            _launch_antigravity_windows(win_app_path)
         else:
             restart_antigravity()
 

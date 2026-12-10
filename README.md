@@ -2,15 +2,28 @@
 
 # 🚀 Antigravity Account Switcher（中文增强版）
 
-**专为 macOS / Windows Google Antigravity 打造的原生菜单栏与系统托盘多账号切换 & 额度监控工具**  
-支持 **Gemini / Claude & GPT** 双组 5 小时与周限额实时环形进度展示、每分钟自动刷新、低风险模式与一键极速切号。
+**跨平台支持 Windows 10/11 & macOS 的 Google Antigravity 原生系统托盘 / 菜单栏多账号切换与额度监控工具**  
+支持 **Gemini / Claude & GPT** 双组 5 小时与周限额实时环形进度展示、每分钟自动刷新、低风险模式与一键极速切号；Windows 版全新升级 **Apple 液态玻璃（Liquid Glass）** 设计语言。
 
+[![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(Liquid%20Glass%20Tray)-0078D6?logo=windows&style=for-the-badge)](https://github.com/congge114/antigravity-switcher-cn/releases)
 [![macOS](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple&style=for-the-badge)](https://apple.com)
-[![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(Zero--Dep%20Tray)-0078D6?logo=windows&style=for-the-badge)](https://github.com/congge114/antigravity-switcher-cn/releases)
+[![Linux](https://img.shields.io/badge/Platform-Linux%20(CLI%20%2F%20Desktop)-FCC624?logo=linux&logoColor=black&style=for-the-badge)](#-其他平台linux)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![Upstream](https://img.shields.io/badge/Based_on-m4tinbeigi--official-0969da?style=for-the-badge&logo=github)](https://github.com/m4tinbeigi-official/antigravity-account-switcher)
 
 </div>
+
+---
+
+## 🖥️ 平台与分支说明
+
+本项目已完整支持 **Windows 10 / 11** 与 **macOS** 双平台原生客户端（同时保留 Linux 脚本）：
+
+| 平台 | 客户端形态 | 源码分支 / 目录 | 安装方式 |
+| --- | --- | --- | --- |
+| **Windows 10 / 11** | 零依赖纯 C# 原生系统托盘单文件（`AntigravityTray.exe`，Apple 液态玻璃 UI） | [`windows` 分支](https://github.com/congge114/antigravity-switcher-cn/tree/windows) · `windows-app/` | 直接下载 [Windows Release](https://github.com/congge114/antigravity-switcher-cn/releases) 或运行 `install.bat` |
+| **macOS** | 原生 Swift 菜单栏弹窗（`NSPopover` + `WKWebView`）与 `.app` 切换器 | [`master` 分支](https://github.com/congge114/antigravity-switcher-cn/tree/master) · `menubar-app/` | 运行 `./install.sh` 一键编译安装 |
+| **Linux** | 终端 CLI 与桌面启动脚本 | `master` 分支 · `switcher_core.py` | 运行 `./install.sh` 或 `AntigravitySwitcher.sh` |
 
 ---
 
@@ -25,94 +38,118 @@
 
 ---
 
-## ✨ 中文增强版新增与优化
+## ✨ 核心特性（Windows & macOS 通用）
 
-在原版功能基础上，针对 **macOS & Windows 10/11 + Antigravity Desktop 2.x** 做了以下重点增强：
+针对 **Windows 10/11 & macOS + Antigravity Desktop 2.x** 深度打磨：
 
-- 🇨🇳 **全中文界面**：菜单栏弹窗、桌面切换器、添加账号向导、系统通知与原生详情窗口全面汉化。
-- 🎨 **全新原生深色菜单栏弹窗（`NSPopover`）**：
-  - 点击顶部菜单栏图标即刻弹出（先读缓存秒开，再按需后台刷新）。
-  - **每个账号独立卡片，清晰展示双组四项额度**：
-    - `Gemini`：`5h` 剩余百分比 + 圆形进度环 + 重置倒计时 ｜ `周` 剩余百分比 + 圆形进度环 + 重置倒计时
-    - `Claude`：`5h` 剩余百分比 + 圆形进度环 + 重置倒计时 ｜ `周` 剩余百分比 + 圆形进度环 + 重置倒计时
-  - 支持悬停查看完整邮箱与四项具体重置时间点；**点击弹窗外部任意区域、切换应用或按 `Esc` 自动收起**。
-  - **自定义原生矢量菜单栏图标**：Antigravity 弧形「A」标志 + 外圈动态 5 小时剩余额度圆环（`isTemplate` 模板模式，自动适配浅色/深色菜单栏）。
+- 🇨🇳 **全中文界面**：系统托盘 / 菜单栏弹窗、内嵌设置、账号保存与添加向导、系统通知与详情页全面汉化。
 - 📊 **精准四项额度采集（接入官方 `agy` CLI）**：
   - 当前登录账号优先调用官方 `agy -p /usage --output-format json`（**0 token 消耗、不触发模型调用**），完整读取 **Gemini 5h / Gemini 周 / Claude 5h / Claude 周**，与 Antigravity 官方「使用量」面板一致。
   - HTTP 降级路径接入 `v1internal:retrieveUserQuotaSummary`，修复原版将 Claude 5h 误标为周限额的问题。
+  - **每个账号独立卡片展示双组四项额度**：彩色环形进度条 + 剩余百分比 + 实时重置倒计时。
 - 🛡️ **低风险模式（默认开启）**：
-  - **平时打开弹窗自动刷新**：仅查询**当前正在登录的 1 个账号**；其他未登录账号 **0 网络请求**，避免同 IP 下频繁多号轮询触发风控。
-  - **退出/切号前自动抓拍快照**：保留非活跃账号离开时的四项额度快照，并根据 `reset_iso` 在**本地自动递减倒计时**；超过重置时间点后自动推算为 `100% 剩余 · 已重置`。
-  - **手动点「🔄 刷新」**：即使勾选了低风险模式，手动点击刷新按钮仍会执行一次强制全量实时查询（且不改变低风险开关状态）。
-- ⏱️ **每分钟自动刷新（默认开启，可一键开关）**：
-  - 弹窗顶部提供「自动刷新」勾选框，后台每 60 秒静默刷新一次**当前登录账号**的实时额度（强制 `--active-only`，绝不轮询其他未登录账号），自动更新顶部菜单栏圆环与悬停额度提示。
-  - 切号期间自动避让、弹窗展开时原地平滑刷新不闪烁，并在 Mac 休眠时自动暂停、唤醒后恢复刷新。
-- 🪟 **独立原生 `WKWebView` 详情窗口**：点击「📊 详情」直接弹出独立深色 macOS 窗口，不再跳转占用 Safari / Chrome 标签页，内置刷新按钮可实时重新拉取。
-- 🔧 **稳定性与兼容性修复**：
-  - 修复 macOS Python 环境缺少系统根证书导致的 `SSL: CERTIFICATE_VERIFY_FAILED` 问题（显式加载 `/etc/ssl/cert.pem`）。
-  - 优化代理环境下的并发度与 TLS 握手自动重试。
-  - 修复 Antigravity 自动续期 Keychain `access_token` 后识别出重复「当前账号」的问题（改为结合 `refresh_token` 与 `id_token_email` 精准匹配）。
-  - **兼容 Agy Powertools 与 ~2.7s 极速切号**：切号前自动保留主进程启动参数（如 `--remote-debugging-port=0`、`--proxy-server=...`），采用先彻底退出再写钥匙串并并行预刷新 Token 的流程，避免切号后二次重启或插件掉线。
+  - 平时打开面板自动刷新仅查询**当前正在登录的 1 个账号**；其他未登录账号 **0 网络请求**，避免同 IP 下高频多号轮询触发风控。
+  - 切号前自动抓拍离开账号的四项额度快照，并根据 `reset_iso` 在本地自动递减倒计时，超过重置时间后自动推算为 `100% 剩余 · 已重置`。
+  - 点击右上角 **刷新** 按钮可随时执行一次强制全量实时查询（不改变低风险开关状态）。
+- ⏱️ **每分钟自动刷新（默认开启，可自由开关）**：
+  - 后台每 60 秒静默刷新一次**当前登录账号**的实时额度，自动更新托盘/菜单栏图标进度环与悬停提示，并在系统休眠时自动暂停、唤醒后恢复。
+- ⚡ **兼容 Agy Powertools 与极速切号**：
+  - 切号前自动捕获并保留主进程启动参数（如 `--remote-debugging-port=0`、`--proxy-server=...`），采用先彻底退出再写系统凭据并并行预刷新 Token 的流程，避免切号后二次重启或插件掉线。
 
 ---
 
-## 📦 安装方法（macOS）
+## 🪟 Windows 10 / 11 专属特性（`windows` 分支 · `v1.2.0-windows`）
 
-### 环境要求
+Windows 版为**零依赖纯 C# 原生系统托盘单文件（`AntigravityTray.exe`，~390KB）**，无需安装 Python、Node.js 或 .NET SDK，无需管理员权限：
+
+- ✨ **Apple 液态玻璃（Liquid Glass）美学重构**：
+  - 支持 **液态玻璃**（实时桌面采样 + 边缘曲率折射 + 棱镜 RGB 色散 + 菲涅尔角边高光）、**毛玻璃**、**不透明** 三种背板材质，切换即时生效并持久化保存。
+  - 顶栏右上角常驻 **☀/☾ 亮暗双形态**一键切换，同步作用于弹窗、右键菜单、保存对话框与 HTML 详情面板。
+  - 按键内置微凸透镜按压反馈、指针跟随光晕、点击水波纹，以及 iOS 26 风格水滴形变拨片开关与弹性分段滑块。
+- ⚙️ **清爽主面板 + 内嵌设置页**：
+  - 主面板专注展示账号额度与底部胶囊操作栏，点击右上角 `⚙` 齿轮在原弹窗内平滑切入设置页（支持 `< 返回`、`完成` 或 `Esc` 返回）。
+  - 设置页集中收纳 **背板材质（液态玻璃 / 毛玻璃 / 不透明）** 与 **基础设置（每分钟自动刷新 / 低风险模式 / 开机自动启动）**，亮暗按钮仍保留在顶栏原位方便随时预览。
+- 🎨 **专属液态玻璃应用图标**：内置 `16 / 24 / 32 / 48 / 64 / 128 / 256 px` 多分辨率 `.ico` 图标，桌面快捷方式、任务栏与托盘动态进度环统一视觉风格。
+- 🔧 **Windows 凭据与切号深度修复**：
+  - 完整兼容 Windows 凭据管理器原生 UTF-8 / UTF-16LE JSON 与 `go-keyring-base64:` 双格式读写，刷新 Token 时保持原格式不破坏，彻底修复「无法确定当前账号邮箱」问题。
+  - 切号时使用原生 `CloseMainWindow()` 优雅关闭并等待 `language_server` 与 `lockfile` 完全释放，通过独立 Shell（`UseShellExecute = true`）重新拉起 Antigravity 并自动置顶前台窗口，避免子进程继承句柄或窗口藏在后台/早退。
+  - 完整适配高 DPI（100% / 125% / 150% / 200%）缩放与中文路径。
+
+---
+
+## 🍎 macOS 专属特性（`master` 分支）
+
+- 🎨 **原生深色菜单栏弹窗（`NSPopover`）**：先读缓存秒开、点击外部区域或按 `Esc` 自动收起；自定义原生矢量模板图标自动适配浅色/深色菜单栏。
+- 🪟 **独立原生 `WKWebView` 详情窗口**：点击「📊 详情」弹出独立深色窗口，内置实时刷新按钮，不占用浏览器标签页。
+- 🔧 **macOS 环境稳定性修复**：显式加载 `/etc/ssl/cert.pem` 解决 `SSL: CERTIFICATE_VERIFY_FAILED`，优化代理并发与 TLS 重试，精准匹配 Keychain 续期后的当前账号。
+
+---
+
+## 📦 安装方法
+
+### 🪟 Windows 10 / 11（推荐）
+
+#### 方式一：直接下载预编译单文件（最简单）
+前往 **[Releases](https://github.com/congge114/antigravity-switcher-cn/releases)** 页面下载最新的 **`AntigravityTray.exe`**（如 `v1.2.0-windows`），放到任意目录双击即可在任务栏右下角系统托盘运行（也可创建桌面快捷方式或在设置页开启「开机自动启动」）。
+
+#### 方式二：从 `windows` 分支零依赖一键编译安装
+```bat
+git clone -b windows https://github.com/congge114/antigravity-switcher-cn.git
+cd antigravity-switcher-cn
+install.bat
+```
+`install.bat` 会调用 Windows 10/11 系统自带的 `.NET Framework 4.x csc.exe` 编译生成带完整图标的 `AntigravityTray.exe`，安装到 `%LOCALAPPDATA%\AntigravitySwitcherCN\`，自动创建桌面与开始菜单快捷方式并启动托盘应用。
+
+---
+
+### 🍎 macOS
+
+#### 环境要求
 - macOS（Apple Silicon `arm64` / Intel `x86_64`）
 - Python 3
 - Xcode Command Line Tools（提供 `swiftc`，用于编译原生菜单栏应用）
 - 已安装 **Google Antigravity**（建议同时安装 `agy` CLI 以获取完整 Gemini 周限额）
 
-### 一键安装
+#### 一键安装
 ```bash
 git clone https://github.com/congge114/antigravity-switcher-cn.git
 cd antigravity-switcher-cn
 ./install.sh
 ```
-
 安装脚本会自动完成：
 1. 编译并安装 `/Applications/AntigravitySwitcher.app`（及桌面快捷方式 `~/Desktop/AntigravitySwitcher.app`）
 2. 编译并启动原生菜单栏应用 `/Applications/AntigravityMenuBar.app`
 3. 注册命令行快捷指令 `agy-switch`（位于 `/opt/homebrew/bin`、`/usr/local/bin` 或 `~/.local/bin`）
 
-> 如需查看 Linux 原始脚本用法，可直接使用仓库中的 `install.sh` 与 `AntigravitySwitcher.sh`。
-
----
-
-## 🪟 安装方法（Windows 10 / 11 原生系统托盘版）
-
-Windows 版采用**零依赖纯 C# 原生托盘单文件（`AntigravityTray.exe`，~200KB）**，与 macOS 菜单栏版功能 1:1 对标：
-- 无需安装 Python、Node.js 或 .NET SDK，无需管理员权限。
-- 直接通过 Win32 `advapi32.dll` 读写 Windows 凭据管理器（精准适配 `gemini:antigravity` UTF-8 凭据格式，并自动兼容保留 Agy Powertools 的 `--remote-debugging-port=0` 启动参数）。
-- 任务栏右下角动态矢量进度环图标（自适应浅色/深色任务栏）+ 暗黑圆角弹出面板 + 四项彩色圆环 + 每分钟自动刷新 + 低风险模式 + 右键一键「开机自启」。
-
-### 方式一：直接下载预编译单文件（最简单）
-前往 **[Releases](https://github.com/congge114/antigravity-switcher-cn/releases)** 页面下载最新的 **`AntigravityTray.exe`**，双击即可在任务栏右下角托盘运行。
-
-### 方式二：源码零依赖一键编译安装
-```bat
-git clone https://github.com/congge114/antigravity-switcher-cn.git
-cd antigravity-switcher-cn
-install.bat
-```
-`install.bat` 会自动调用 Windows 10/11 系统自带的 `.NET Framework 4.x csc.exe` 编译生成 `AntigravityTray.exe`，安装到 `%LOCALAPPDATA%\AntigravitySwitcherCN\` 并创建桌面/开始菜单快捷方式，随后直接启动托盘应用。
+### 🐧 其他平台（Linux）
+Linux 用户可直接使用 `master` 分支中的 `./install.sh` 与 `AntigravitySwitcher.sh`。
 
 ---
 
 ## 🎮 使用说明
 
-### 1. 顶部菜单栏（推荐）
-- **左键点击**顶部菜单栏图标：打开多账号额度弹窗。
-  - 点击非当前账号卡片即可直接切换账号。
-  - 勾选/取消 **「低风险」**：控制平时自动刷新是否仅查当前账号（配置保存于 `~/.gemini/accounts/settings.json`）。
-  - 点击 **「🔄 刷新」**：跳过 45 秒缓存，执行一次全量实时刷新。
-  - 底部快捷按钮：`➕ 添加账号` / `💾 保存当前` / `📊 详情` / `🚀 打开` / `退出`。
-- **右键点击**顶部菜单栏图标：快速退出菜单栏应用。
+### 1. Windows 系统托盘 / macOS 顶部菜单栏（推荐）
+- **左键点击**任务栏右下角托盘图标（Windows）或顶部菜单栏图标（macOS）：打开多账号额度弹窗。
+  - 点击非当前账号卡片即可直接切换账号（Windows 右键卡片还支持直接切换或删除）。
+  - **Windows 顶栏按钮**：`⚙` 打开内嵌设置页（切换 `液态玻璃 / 毛玻璃 / 不透明` 背板材质，管理 `每分钟自动刷新 / 低风险模式 / 开机自动启动`）；`☀/☾` 一键切换深色/浅色模式；`↻` 跳过缓存执行一次全量实时刷新。
+  - **底部快捷操作**：`+ 添加账号` / `保存当前` / `详情` / `打开` / `退出`。
+- **右键点击**托盘/菜单栏图标：打开快捷菜单（Windows 支持直接切换外观材质、亮暗模式、开机自启与退出）。
 
 > **关于非活跃账号的 `Gemini 周限额`**：Google 的直接 HTTP 接口目前仅返回 `Claude/GPT` 的周限额与 `Gemini 5h`，不返回 `Gemini 周限额`。只需切到某个账号登录过一次，工具就会自动通过官方 `agy -p /usage` 记录该号的 `Gemini 周限额` 快照并持续在本地保留与倒计时。
 
 ### 2. 命令行模式（CLI）
+
+**Windows（`AntigravityTray.exe`）：**
+```powershell
+.\AntigravityTray.exe --usage-json                 # 输出多账号额度 JSON（遵守低风险设置）
+.\AntigravityTray.exe --usage-json --force --all   # 低风险模式下强制单次全量查询
+.\AntigravityTray.exe --list                       # 列出已保存账号
+.\AntigravityTray.exe --save                       # 保存当前已登录账号
+.\AntigravityTray.exe --switch user@gmail.com      # 切换到指定账号
+.\AntigravityTray.exe --self-test                  # 运行内置 9 项安全与凭据自测
+```
+
+**macOS（`agy-switch`）：**
 ```bash
 agy-switch --usage                 # 终端查看当前账号额度
 agy-switch --usage-gui             # 打开原生 WKWebView 详情窗口
@@ -132,7 +169,7 @@ agy-switch --about                 # 查看关于信息与原作者仓库
 ## 🔒 隐私与数据安全
 
 - **100% 本地运行，无任何第三方服务器与遥测**。
-- 所有账号凭据、缓存与设置均仅保存在你的本机 `~/.gemini/accounts/` 目录及系统钥匙串中（`.gitignore` 已忽略 `*.token`、`manifest.json`、`usage_cache.json` 等敏感文件，**请勿手动提交个人凭据**）。
+- 所有账号凭据、缓存与设置均仅保存在你的本机 `~/.gemini/accounts/` 目录及系统钥匙串 / Windows 凭据管理器中（`.gitignore` 已忽略 `*.token`、`manifest.json`、`usage_cache.json` 等敏感文件，**请勿手动提交个人凭据**）。
 - 请求仅发往 Google 官方认证/额度接口或本机 `agy` CLI。
 
 ---

@@ -76,7 +76,31 @@ namespace AntigravitySwitcher
                 "AutoRefresh", "AutoRefreshEnabled");
             ModelValues.Write(settings, ReadFlag(data, true, "low_risk_mode", "low_risk", "lowRiskMode"),
                 "LowRiskMode", "LowRisk", "LowRiskEnabled");
+            string backdrop = NormalizeBackdropStyle(FirstString(data, "backdrop_style", "backdropStyle", "material"));
+            string theme = NormalizeThemeMode(FirstString(data, "theme_mode", "themeMode", "theme"));
+            ModelValues.Write(settings, backdrop, "BackdropStyle");
+            ModelValues.Write(settings, theme, "ThemeMode");
             return (AppSettings)settings;
+        }
+
+        internal static string NormalizeBackdropStyle(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return "liquid";
+            string s = raw.Trim().ToLowerInvariant();
+            if (s == "frosted" || s == "acrylic" || s == "blur")
+                return "frosted";
+            if (s == "opaque" || s == "solid")
+                return "opaque";
+            return "liquid";
+        }
+
+        internal static string NormalizeThemeMode(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return "dark";
+            string s = raw.Trim().ToLowerInvariant();
+            return s == "light" ? "light" : "dark";
         }
 
         private static bool ReadFlag(Dictionary<string, object> data, bool fallback, params string[] keys)
@@ -99,6 +123,8 @@ namespace AntigravitySwitcher
             var data = ReadJson(AppPaths.SettingsPath);
             data["auto_refresh"] = AutoRefreshEnabled(settings);
             data["low_risk_mode"] = LowRiskEnabled(settings);
+            data["backdrop_style"] = BackdropStyleOf(settings);
+            data["theme_mode"] = ThemeModeOf(settings);
             if (data.ContainsKey("auto_refresh_enabled"))
                 data["auto_refresh_enabled"] = data["auto_refresh"];
             if (data.ContainsKey("low_risk"))
@@ -116,6 +142,16 @@ namespace AntigravitySwitcher
             return ModelValues.Read(settings, true, "LowRiskMode", "LowRisk", "LowRiskEnabled");
         }
 
+        internal static string BackdropStyleOf(AppSettings settings)
+        {
+            return NormalizeBackdropStyle(ModelValues.Read(settings, "liquid", "BackdropStyle"));
+        }
+
+        internal static string ThemeModeOf(AppSettings settings)
+        {
+            return NormalizeThemeMode(ModelValues.Read(settings, "dark", "ThemeMode"));
+        }
+
         internal static AppSettings UpdatePreferences(bool autoRefresh, bool lowRisk)
         {
             object settings = LoadSettings();
@@ -125,10 +161,123 @@ namespace AntigravitySwitcher
             return (AppSettings)settings;
         }
 
+        internal static AppSettings UpdateAppearance(string backdropStyle, string themeMode)
+        {
+            object settings = LoadSettings();
+            ModelValues.Write(settings, NormalizeBackdropStyle(backdropStyle), "BackdropStyle");
+            ModelValues.Write(settings, NormalizeThemeMode(themeMode), "ThemeMode");
+            SaveSettings((AppSettings)settings);
+            return (AppSettings)settings;
+        }
+
+        internal static Dictionary<string, object> ReadJsonStrict(string path, out bool existed)
+        {
+            string text;
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+                {
+                    text = sr.ReadToEnd();
+                }
+                existed = true;
+            }
+            catch (FileNotFoundException)
+            {
+                existed = false;
+                return new Dictionary<string, object>();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                existed = false;
+                return new Dictionary<string, object>();
+            }
+            catch (Exception ex)
+            {
+                throw new IOException("无法读取配置文件: " + Path.GetFileName(path) + " (" + ex.Message + ")", ex);
+            }
+
+            if (string.IsNullOrWhiteSpace(text))
+                throw new IOException("配置文件内容为空，已中止写入以防覆盖数据: " + Path.GetFileName(path));
+            var parsed = JsonHelper.DeserializeDict(text);
+            if (parsed == null)
+                throw new IOException("配置文件格式损坏，已中止写入以防覆盖数据: " + Path.GetFileName(path));
+            return parsed;
+        }
+
+        internal static bool IsPathInsideDirectory(string filePath, string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(directoryPath))
+                return false;
+            try
+            {
+                string rootDir = Path.GetFullPath(directoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string fullDir = rootDir + Path.DirectorySeparatorChar;
+                string fullFile = Path.GetFullPath(filePath);
+                if (!fullFile.StartsWith(fullDir, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (Directory.Exists(rootDir) && (File.GetAttributes(rootDir) & FileAttributes.ReparsePoint) != 0)
+                    return false;
+                string cursor = fullFile;
+                while (!string.IsNullOrEmpty(cursor) && cursor.Length > rootDir.Length)
+                {
+                    if (File.Exists(cursor) || Directory.Exists(cursor))
+                    {
+                        if ((File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0)
+                            return false;
+                    }
+                    cursor = Path.GetDirectoryName(cursor);
+                }
+                return true;
+            }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (PathTooLongException) { return false; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        internal static string ResolveTokenFilePath(string key, AccountManifestEntry entry)
+        {
+            if (string.IsNullOrWhiteSpace(key) || key == AppConstants.UnsavedAccountKey)
+                return null;
+            string explicitPath = entry != null ? entry.TokenFile : null;
+            if (!string.IsNullOrWhiteSpace(explicitPath) && IsPathInsideDirectory(explicitPath, AppPaths.AccountsDir))
+                return Path.GetFullPath(explicitPath);
+            string derived = AppPaths.SafeTokenFilePath(key);
+            return string.IsNullOrWhiteSpace(derived) ? null : Path.GetFullPath(derived);
+        }
+
         public static Dictionary<string, AccountManifestEntry> LoadManifest()
         {
-            var root = ReadJson(AppPaths.ManifestPath);
-            var data = Child(root, "accounts") ?? root;
+            try { return ParseManifestDict(ReadJson(AppPaths.ManifestPath), false); }
+            catch (IOException) { return new Dictionary<string, AccountManifestEntry>(StringComparer.OrdinalIgnoreCase); }
+        }
+
+        internal static Dictionary<string, AccountManifestEntry> LoadManifestStrict()
+        {
+            bool existed;
+            return ParseManifestDict(ReadJsonStrict(AppPaths.ManifestPath, out existed), true);
+        }
+
+        internal static Dictionary<string, AccountManifestEntry> ParseManifestDict(Dictionary<string, object> root, bool strict)
+        {
+            object rawAccounts;
+            Dictionary<string, object> data;
+            if (root.TryGetValue("accounts", out rawAccounts))
+            {
+                data = Dictionary(rawAccounts);
+                if (data == null)
+                {
+                    if (strict)
+                        throw new IOException("manifest.json 中 accounts 字段格式无效，已中止写入以防覆盖数据");
+                    return new Dictionary<string, AccountManifestEntry>(StringComparer.OrdinalIgnoreCase);
+                }
+            }
+            else
+            {
+                data = root;
+            }
             var manifest = new Dictionary<string, AccountManifestEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var pair in data)
             {
@@ -149,7 +298,8 @@ namespace AntigravitySwitcher
                         "SavedAt", "CreatedAt", "SavedAtIso");
                     ModelValues.Write(model, FirstString(entry, "updated_at", "UpdatedAt"), "UpdatedAt", "UpdatedAtIso");
                 }
-                if (string.IsNullOrWhiteSpace(((AccountManifestEntry)model).TokenFile))
+                if (string.IsNullOrWhiteSpace(((AccountManifestEntry)model).TokenFile) ||
+                    !IsPathInsideDirectory(((AccountManifestEntry)model).TokenFile, AppPaths.AccountsDir))
                 {
                     ((AccountManifestEntry)model).TokenFile = AppPaths.SafeTokenFilePath(pair.Key);
                 }
@@ -164,10 +314,13 @@ namespace AntigravitySwitcher
             string timestamp = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
             string savedAt = ModelValues.Read(previous, timestamp, "SavedAt", "CreatedAt", "SavedAtIso");
             string previousLabel = ModelValues.Read(previous, "", "Label", "CustomLabel", "DisplayName");
+            string previousTokenFile = ModelValues.Read<string>(previous, null, "TokenFile");
             ModelValues.Write(entry, key, "Key", "AccountKey");
             ModelValues.Write(entry, email, "Email", "AccountEmail");
             ModelValues.Write(entry, string.IsNullOrWhiteSpace(label) ? previousLabel : label.Trim(),
                 "Label", "CustomLabel", "DisplayName");
+            if (!string.IsNullOrWhiteSpace(previousTokenFile) && IsPathInsideDirectory(previousTokenFile, AppPaths.AccountsDir))
+                ModelValues.Write(entry, Path.GetFullPath(previousTokenFile), "TokenFile");
             ModelValues.Write(entry, savedAt, "SavedAt", "CreatedAt", "SavedAtIso");
             ModelValues.Write(entry, timestamp, "UpdatedAt", "UpdatedAtIso");
             return (AccountManifestEntry)entry;
@@ -180,8 +333,16 @@ namespace AntigravitySwitcher
 
         public static void SaveManifest(Dictionary<string, AccountManifestEntry> manifest)
         {
-            var root = ReadJson(AppPaths.ManifestPath);
-            var wrapped = Child(root, "accounts");
+            bool existed;
+            var root = ReadJsonStrict(AppPaths.ManifestPath, out existed);
+            object rawAccounts;
+            Dictionary<string, object> wrapped = null;
+            if (root.TryGetValue("accounts", out rawAccounts))
+            {
+                wrapped = Dictionary(rawAccounts);
+                if (wrapped == null)
+                    throw new IOException("manifest.json 中 accounts 字段格式无效，已中止写入以防覆盖数据");
+            }
             var old = wrapped ?? root;
             var output = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             foreach (var pair in manifest)
@@ -340,6 +501,8 @@ namespace AntigravitySwitcher
             var paths = new List<string>((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator));
             paths.Add(Path.Combine(profile, ".local", "bin"));
             paths.Add(Path.Combine(profile, ".gemini", "bin"));
+            paths.Add(Path.Combine(profile, ".gemini", "antigravity", "bin"));
+            paths.Add(Path.Combine(local, "agy", "bin"));
             paths.Add(Path.Combine(local, "Programs", "Antigravity", "bin"));
             paths.Add(Path.Combine(local, "Programs", "antigravity", "bin"));
             paths.Add(Path.Combine(roaming, "Antigravity", "bin"));
@@ -581,7 +744,15 @@ namespace AntigravitySwitcher
 
         public static AccountUsage FetchAntigravityUsageHttp(string tokenStr, string knownEmail, int timeoutMs)
         {
-            string accessToken = WinCredManager.AccessToken(tokenStr);
+            string updatedToken;
+            return FetchAntigravityUsageHttp(tokenStr, knownEmail, timeoutMs, out updatedToken);
+        }
+
+        internal static AccountUsage FetchAntigravityUsageHttp(string tokenStr, string knownEmail, int timeoutMs, out string updatedToken)
+        {
+            updatedToken = null;
+            string workingToken = tokenStr;
+            string accessToken = WinCredManager.AccessToken(workingToken);
             var request = new Dictionary<string, object>();
             HttpStatusCode status;
             var models = PostJson("fetchAvailableModels", accessToken, timeoutMs, request, out status);
@@ -590,9 +761,11 @@ namespace AntigravitySwitcher
             if (attemptedRefresh)
             {
                 bool refreshed;
-                string updated = WinCredManager.RefreshTokenPayloadIfNeeded(tokenStr, int.MaxValue, out refreshed);
+                string updated = WinCredManager.RefreshTokenPayloadIfNeeded(workingToken, int.MaxValue, out refreshed);
                 if (refreshed)
                 {
+                    workingToken = updated;
+                    updatedToken = updated;
                     accessToken = WinCredManager.AccessToken(updated);
                     models = PostJson("fetchAvailableModels", accessToken, timeoutMs, request, out status);
                 }
@@ -605,10 +778,13 @@ namespace AntigravitySwitcher
             if (!attemptedRefresh && (status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden))
             {
                 bool refreshed;
-                string updated = WinCredManager.RefreshTokenPayloadIfNeeded(tokenStr, int.MaxValue, out refreshed);
+                string updated = WinCredManager.RefreshTokenPayloadIfNeeded(workingToken, int.MaxValue, out refreshed);
                 if (refreshed)
+                {
+                    updatedToken = updated;
                     summary = PostJson("retrieveUserQuotaSummary", WinCredManager.AccessToken(updated),
                         timeoutMs, request, out status);
+                }
             }
             var usage = new AccountUsage { Email = knownEmail };
             if (summary != null)
@@ -722,20 +898,46 @@ namespace AntigravitySwitcher
 
         internal static string ReadSavedToken(string key, AccountManifestEntry entry)
         {
-            if (string.IsNullOrWhiteSpace(key) || key == AppConstants.UnsavedAccountKey)
-                return null;
-            string explicitPath = entry != null ? entry.TokenFile : null;
-            if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
-            {
-                string fromEntry = AtomicFs.ReadAllTextSafe(explicitPath);
-                if (fromEntry != null)
-                    return fromEntry.Trim();
-            }
-            string path = AppPaths.SafeTokenFilePath(key);
+            string path = ResolveTokenFilePath(key, entry);
             if (string.IsNullOrEmpty(path))
                 return null;
             string token = AtomicFs.ReadAllTextSafe(path);
             return token == null ? null : token.Trim();
+        }
+
+        private static void PersistRefreshedTokenSafely(string key, AccountManifestEntry entry, string originalToken, string updatedToken, bool isActive)
+        {
+            if (string.IsNullOrWhiteSpace(updatedToken) || string.Equals(updatedToken, originalToken, StringComparison.Ordinal))
+                return;
+            try
+            {
+                SwitcherEngine.TryRunWithSwitchLock(delegate
+                {
+                    if (!string.IsNullOrWhiteSpace(key) && key != AppConstants.UnsavedAccountKey)
+                    {
+                        string path = ResolveTokenFilePath(key, entry);
+                        if (!string.IsNullOrEmpty(path) && IsPathInsideDirectory(path, AppPaths.AccountsDir) && File.Exists(path))
+                        {
+                            string currentOnDisk = AtomicFs.ReadAllTextSafe(path);
+                            if (currentOnDisk != null && string.Equals(currentOnDisk, originalToken, StringComparison.Ordinal))
+                                AtomicFs.WriteAllTextAtomic(path, updatedToken);
+                        }
+                    }
+                    if (isActive)
+                    {
+                        string currentActive = WinCredManager.GetActiveToken();
+                        if (string.Equals(currentActive, originalToken, StringComparison.Ordinal))
+                        {
+                            string err;
+                            WinCredManager.SetActiveToken(updatedToken, out err);
+                        }
+                    }
+                });
+            }
+            catch (Exception)
+            {
+                DiagnosticLogger.LogSwitch("could not persist refreshed token after quota query");
+            }
         }
 
         private static string AccountEmail(string key, string token, Dictionary<string, AccountManifestEntry> manifest)
@@ -812,7 +1014,13 @@ namespace AntigravitySwitcher
                 {
                     result = FetchActiveUsageViaCli(email);
                     if (result == null || !result.HasAllFourWindows)
-                        result = MergeWindows(result, FetchAntigravityUsageHttp(token, email, 3000));
+                    {
+                        string refreshedToken;
+                        result = MergeWindows(result, FetchAntigravityUsageHttp(token, email, 3000, out refreshedToken));
+                        AccountManifestEntry activeEntry;
+                        manifest.TryGetValue(activeKey, out activeEntry);
+                        PersistRefreshedTokenSafely(activeKey, activeEntry, token, refreshedToken, true);
+                    }
                     if (!WinCredManager.TokensSameAccount(WinCredManager.GetActiveToken(), token, null))
                         return LoadLocalSnapshot(out needsRefresh);
                 }
@@ -836,7 +1044,11 @@ namespace AntigravitySwitcher
                     manifest.TryGetValue(key, out mfEntry);
                     string saved = ReadSavedToken(key, mfEntry);
                     if (!string.IsNullOrWhiteSpace(saved))
-                        result = FetchAntigravityUsageHttp(saved, email, 3000);
+                    {
+                        string refreshedToken;
+                        result = FetchAntigravityUsageHttp(saved, email, 3000, out refreshedToken);
+                        PersistRefreshedTokenSafely(key, mfEntry, saved, refreshedToken, false);
+                    }
                 }
                 if (result != null)
                 {
@@ -880,7 +1092,13 @@ namespace AntigravitySwitcher
                 return cached;
             AccountUsage fresh = allowCli ? FetchActiveUsageViaCli(email) : null;
             if (fresh == null || !fresh.HasAllFourWindows)
-                fresh = MergeWindows(fresh, FetchAntigravityUsageHttp(token, email, httpTimeoutMs));
+            {
+                string refreshedToken;
+                fresh = MergeWindows(fresh, FetchAntigravityUsageHttp(token, email, httpTimeoutMs, out refreshedToken));
+                AccountManifestEntry activeEntry;
+                manifest.TryGetValue(key, out activeEntry);
+                PersistRefreshedTokenSafely(key, activeEntry, token, refreshedToken, true);
+            }
             if (fresh == null || !WinCredManager.TokensSameAccount(WinCredManager.GetActiveToken(), token, null))
                 return cached;
             PreserveGeminiWeekly(fresh, cached);
@@ -920,49 +1138,93 @@ namespace AntigravitySwitcher
 
         public static void GenerateHtmlDashboard(UsageSnapshot snapshot, string activeKey)
         {
-            var html = new StringBuilder("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">");
+            var settings = LoadSettings();
+            string theme = ThemeModeOf(settings);
+            string material = BackdropStyleOf(settings);
+            var html = new StringBuilder();
+            html.Append("<!doctype html><html lang=\"zh-CN\" data-theme=\"").Append(theme)
+                .Append("\" data-material=\"").Append(material).Append("\"><head><meta charset=\"utf-8\">");
             html.Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
             html.Append("<title>Antigravity 账号额度</title><style>");
-            html.Append("body{background:#141821;color:#fff;font:16px system-ui;max-width:900px;margin:4rem auto;padding:0 1rem}");
-            html.Append("article{background:#1b2232;border:1px solid #2a354d;border-radius:14px;padding:1rem 1.5rem;margin:1rem 0}");
-            html.Append("h1{font-size:1.7rem}h2{font-size:1.15rem;overflow-wrap:anywhere}small{color:#b0bed0}table{width:100%;border-collapse:collapse}");
-            html.Append("th,td{text-align:left;padding:.6rem;border-top:1px solid #2a354d}meter{width:6rem;margin-right:.5rem}</style>");
-            html.Append("<h1>Antigravity 账号额度</h1>");
+            html.Append(":root{color-scheme:dark;--bg:#0a0b10;--bg-accent-1:rgba(10,132,255,.32);--bg-accent-2:rgba(48,209,88,.24);--bg-accent-3:rgba(191,90,242,.26);--surface:rgba(20,22,30,.36);--surface-solid:#1e1e22;--chrome:rgba(18,20,28,.44);--border:rgba(255,255,255,.22);--border-top:rgba(255,255,255,.55);--border-active:rgba(76,232,120,.58);--text:#f8f8fa;--text-2:#dfdfe6;--text-3:#a8a8b2;--track:rgba(255,255,255,.12);--green:#30d158;--orange:#ff9f0a;--red:#ff453a;--blue:#0a84ff;--badge-active-bg:rgba(48,209,88,.18);--badge-bg:rgba(255,255,255,.12);--blur:6px;--sat:200%;--shadow:0 14px 40px rgba(0,0,0,.38),inset 1px 1px 0 rgba(255,255,255,.36),inset -1px -1px 0 rgba(160,210,255,.18)}");
+            html.Append("html[data-theme='light']{color-scheme:light;--bg:#dce6f7;--bg-accent-1:rgba(0,122,255,.28);--bg-accent-2:rgba(52,199,89,.24);--bg-accent-3:rgba(175,82,222,.22);--surface:rgba(255,255,255,.42);--surface-solid:#ffffff;--chrome:rgba(255,255,255,.48);--border:rgba(60,60,67,.16);--border-top:rgba(255,255,255,.95);--border-active:rgba(30,130,56,.46);--text:#161618;--text-2:#323238;--text-3:#52525c;--track:rgba(120,120,128,.20);--green:#1e8238;--orange:#d26c00;--red:#d70015;--blue:#0071ec;--badge-active-bg:rgba(30,130,56,.15);--badge-bg:rgba(120,120,128,.14);--shadow:0 12px 34px rgba(0,0,0,.10),inset 1px 1px 0 rgba(255,255,255,.92),inset -1px -1px 0 rgba(120,180,255,.26)}");
+            html.Append("html[data-material='frosted']{--blur:32px;--sat:135%;--surface:rgba(28,28,34,.76);--chrome:rgba(24,24,30,.78);--border-top:rgba(255,255,255,.20);--shadow:0 10px 30px rgba(0,0,0,.28)}");
+            html.Append("html[data-theme='light'][data-material='frosted']{--surface:rgba(255,255,255,.80);--chrome:rgba(248,248,252,.82);--shadow:0 8px 26px rgba(0,0,0,.08)}");
+            html.Append("html[data-material='opaque']{--blur:0px;--sat:100%;--surface:var(--surface-solid);--chrome:var(--surface-solid);--border-top:var(--border);--shadow:0 6px 20px rgba(0,0,0,.14)}");
+            html.Append("*{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:400 15px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;transition:background .28s ease,color .22s ease}");
+            html.Append("html:not([data-material='opaque']) body{background-image:radial-gradient(660px 400px at 14% 8%,var(--bg-accent-1),transparent 65%),radial-gradient(580px 380px at 86% 18%,var(--bg-accent-2),transparent 65%),radial-gradient(620px 440px at 50% 92%,var(--bg-accent-3),transparent 68%)}");
+            html.Append(".topbar{position:sticky;top:0;z-index:10;background:var(--chrome);backdrop-filter:blur(var(--blur)) saturate(var(--sat));-webkit-backdrop-filter:blur(var(--blur)) saturate(var(--sat));border-bottom:1px solid var(--border);padding:14px 24px;transition:background .25s ease,backdrop-filter .25s ease}");
+            html.Append(".topbar-inner{max-width:780px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}");
+            html.Append(".brand{display:flex;align-items:center;gap:12px}.brand-mark{width:32px;height:32px;border-radius:50%;background:linear-gradient(180deg,rgba(255,255,255,.22),rgba(255,255,255,.04));border:1px solid var(--border-top);display:grid;place-items:center;font-weight:700;font-size:15px}");
+            html.Append("h1{margin:0;font-size:19px;font-weight:650;letter-spacing:-0.02em;line-height:1.2}.subtitle{font-size:12px;color:var(--text-3);margin-top:2px}");
+            html.Append(".controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.seg{display:inline-flex;padding:3px;border-radius:999px;background:var(--badge-bg);border:1px solid var(--border);box-shadow:inset 0 1px 0 rgba(255,255,255,.18)}.seg button{position:relative;overflow:hidden;appearance:none;border:0;background:transparent;color:var(--text-3);font:500 12px/1 inherit;padding:6px 12px;border-radius:999px;cursor:pointer;transition:background 220ms cubic-bezier(.32,.72,0,1),color 180ms ease,transform 260ms cubic-bezier(.34,1.56,.64,1)}.seg button.on{background:var(--surface);color:var(--text);box-shadow:0 2px 8px rgba(0,0,0,.22),inset 0 1px 0 var(--border-top)}.seg button:active{transform:scale(.92)}");
+            html.Append(".pill-btn{position:relative;overflow:hidden;appearance:none;border:1px solid var(--border);border-top-color:var(--border-top);background:var(--badge-bg);color:var(--text);font:500 12.5px/1 inherit;padding:8px 14px;border-radius:999px;cursor:pointer;transition:transform 320ms cubic-bezier(.34,1.56,.64,1),background 180ms ease,box-shadow 180ms ease}.pill-btn:hover{background:rgba(120,120,128,.24);box-shadow:0 4px 16px rgba(0,0,0,.18)}.pill-btn:active{transform:scale(.91)}");
+            html.Append(".ripple{position:absolute;border-radius:50%;pointer-events:none;background:radial-gradient(circle,rgba(255,255,255,.55) 0%,rgba(255,255,255,.18) 55%,transparent 72%);transform:translate(-50%,-50%) scale(0);animation:lgRipple 440ms cubic-bezier(.22,1,.36,1) forwards}@keyframes lgRipple{to{transform:translate(-50%,-50%) scale(2.8);opacity:0}}");
+            html.Append("main{max-width:780px;margin:24px auto 48px;padding:0 20px;display:grid;gap:14px}");
+            html.Append(".card{position:relative;overflow:hidden;background:var(--surface);backdrop-filter:blur(var(--blur)) saturate(var(--sat));-webkit-backdrop-filter:blur(var(--blur)) saturate(var(--sat));border:1px solid var(--border);border-top-color:var(--border-top);border-radius:18px;padding:18px 20px;box-shadow:var(--shadow);transition:transform 340ms cubic-bezier(.34,1.45,.64,1),border-color 200ms ease,background .25s ease}");
+            html.Append(".card::before{content:'';position:absolute;inset:0;pointer-events:none;background:radial-gradient(280px circle at var(--mx,50%) var(--my,0%),rgba(255,255,255,.18),transparent 65%);opacity:var(--mo,0);transition:opacity 200ms ease}");
+            html.Append("html[data-material='liquid'] .card{backdrop-filter:url(#lg-refract) blur(5px) saturate(210%);-webkit-backdrop-filter:blur(6px) saturate(210%)}");
+            html.Append(".card.active{border-color:var(--border-active)}.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--border)}");
+            html.Append(".acct{display:flex;align-items:center;gap:10px;min-width:0}.dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px var(--badge-active-bg);flex:0 0 auto}");
+            html.Append("h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-0.01em;overflow-wrap:anywhere}");
+            html.Append(".badge{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:var(--badge-bg);color:var(--text-3);white-space:nowrap}.badge.active{background:var(--badge-active-bg);color:var(--green)}");
+            html.Append(".rows{display:grid;gap:14px;padding-top:16px}.row{display:grid;grid-template-columns:92px 1fr 1fr;align-items:center;gap:14px}");
+            html.Append(".family{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:var(--text-2)}.fdot{width:7px;height:7px;border-radius:50%}.fdot.g{background:#64d2ff}.fdot.c{background:#e0a86e}");
+            html.Append(".metric{display:flex;align-items:center;gap:12px}.ring-wrap{position:relative;width:48px;height:48px;flex:0 0 auto}.ring-wrap svg{width:48px;height:48px;transform:rotate(-90deg)}");
+            html.Append(".ring-track{fill:none;stroke:var(--track);stroke-width:4.5}.ring-val{fill:none;stroke-width:4.5;stroke-linecap:round;transition:stroke-dashoffset 520ms cubic-bezier(.32,.72,0,1)}");
+            html.Append(".ring-pct{position:absolute;inset:0;display:grid;place-items:center;font-size:12px;font-weight:650}");
+            html.Append(".m-label{font-size:13px;font-weight:600;color:var(--text-2)}.m-sub{font-size:12px;color:var(--text-3);margin-top:2px}.m-sub.reset{color:var(--green)}");
+            html.Append("@media(max-width:560px){.row{grid-template-columns:1fr;gap:10px}}");
+            html.Append("@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}");
+            html.Append("@media(prefers-reduced-transparency:reduce){.topbar,.card{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--surface-solid)}}");
+            html.Append("</style></head><body><svg width=\"0\" height=\"0\" style=\"position:absolute\"><defs><filter id=\"lg-refract\"><feTurbulence type=\"fractalNoise\" baseFrequency=\"0.012\" numOctaves=\"2\" result=\"n\"/><feDisplacementMap in=\"SourceGraphic\" in2=\"n\" scale=\"10\" xChannelSelector=\"R\" yChannelSelector=\"G\"/></filter></defs></svg>");
+            html.Append("<header class=\"topbar\"><div class=\"topbar-inner\"><div class=\"brand\"><div class=\"brand-mark\">A</div><div><h1>Antigravity 账号额度</h1><div class=\"subtitle\">更新于 ");
+            html.Append(WebUtility.HtmlEncode(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)));
+            html.Append("</div></div></div><div class=\"controls\"><div class=\"seg\" id=\"matSeg\"><button data-m=\"liquid\">液态玻璃</button><button data-m=\"frosted\">毛玻璃</button><button data-m=\"opaque\">不透明</button></div><button class=\"pill-btn\" id=\"themeBtn\"></button><button class=\"pill-btn\" onclick=\"location.reload()\">刷新</button></div></div></header><main>");
             foreach (var account in snapshot.Accounts)
             {
-                html.Append("<article><h2>").Append(WebUtility.HtmlEncode(account.Email)).Append(" <small>");
-                if (account.Key == activeKey)
-                    html.Append("当前使用");
+                bool isActive = account.Key == activeKey;
+                html.Append("<article class=\"card").Append(isActive ? " active" : "").Append("\"><div class=\"card-head\"><div class=\"acct\">");
+                if (isActive)
+                    html.Append("<span class=\"dot\"></span>");
+                html.Append("<h2>").Append(WebUtility.HtmlEncode(account.Email)).Append("</h2></div>");
+                if (isActive)
+                    html.Append("<span class=\"badge active\">当前使用</span>");
                 else if (account.IsSnapshot)
-                    html.Append("快照");
-                html.Append("</small></h2><table><thead><tr><th>模型</th><th>5h</th><th>周</th></tr></thead><tbody>");
-                WriteDashboardRow(html, "Gemini", account.Gemini5h, account.GeminiWeekly);
-                WriteDashboardRow(html, "Claude", account.Claude5h, account.ClaudeWeekly);
-                html.Append("</tbody></table></article>");
+                    html.Append("<span class=\"badge\">快照</span>");
+                html.Append("</div><div class=\"rows\">");
+                WriteDashboardRow(html, "Gemini", "g", account.Gemini5h, account.GeminiWeekly);
+                WriteDashboardRow(html, "Claude", "c", account.Claude5h, account.ClaudeWeekly);
+                html.Append("</div></article>");
             }
-            html.Append("</html>");
+            html.Append("</main><script>(function(){var r=document.documentElement,tb=document.getElementById('themeBtn'),bs=document.querySelectorAll('#matSeg button');function sync(){var t=r.getAttribute('data-theme'),m=r.getAttribute('data-material');tb.textContent=t==='light'?'暗色':'亮色';bs.forEach(function(b){b.classList.toggle('on',b.getAttribute('data-m')===m)})}function spawnRipple(el,ev){var rc=el.getBoundingClientRect(),sp=document.createElement('span');sp.className='ripple';var sz=Math.max(rc.width,rc.height);sp.style.width=sp.style.height=sz+'px';sp.style.left=(ev.clientX-rc.left)+'px';sp.style.top=(ev.clientY-rc.top)+'px';el.appendChild(sp);setTimeout(function(){sp.remove()},460)}document.querySelectorAll('button').forEach(function(b){b.addEventListener('pointerdown',function(ev){spawnRipple(b,ev)})});document.querySelectorAll('.card').forEach(function(c){c.addEventListener('pointermove',function(ev){var rc=c.getBoundingClientRect();c.style.setProperty('--mx',(ev.clientX-rc.left)+'px');c.style.setProperty('--my',(ev.clientY-rc.top)+'px');c.style.setProperty('--mo','1')});c.addEventListener('pointerleave',function(){c.style.setProperty('--mo','0')})});bs.forEach(function(b){b.onclick=function(){r.setAttribute('data-material',b.getAttribute('data-m'));sync()}});tb.onclick=function(){r.setAttribute('data-theme',r.getAttribute('data-theme')==='light'?'dark':'light');sync()};sync()})();</script></body></html>");
             AtomicFs.WriteAllTextAtomic(AppPaths.DashboardPath, html.ToString());
         }
 
-        private static void WriteDashboardRow(StringBuilder html, string family, QuotaMetric fiveHours, QuotaMetric week)
+        private static void WriteDashboardRow(StringBuilder html, string family, string dotClass, QuotaMetric fiveHours, QuotaMetric week)
         {
-            html.Append("<tr><th>").Append(family).Append("</th>");
-            WriteDashboardCell(html, fiveHours);
-            WriteDashboardCell(html, week);
-            html.Append("</tr>");
+            html.Append("<div class=\"row\"><div class=\"family\"><span class=\"fdot ").Append(dotClass).Append("\"></span>")
+                .Append(WebUtility.HtmlEncode(family)).Append("</div>");
+            WriteDashboardCell(html, "5 小时", fiveHours);
+            WriteDashboardCell(html, "周限额", week);
+            html.Append("</div>");
         }
 
-        private static void WriteDashboardCell(StringBuilder html, QuotaMetric quota)
+        private static void WriteDashboardCell(StringBuilder html, string windowLabel, QuotaMetric quota)
         {
-            if (quota == null || !quota.RemainingPct.HasValue)
-            {
-                html.Append("<td>—</td>");
-                return;
-            }
-            string pct = quota.RemainingPct.Value.ToString("0", CultureInfo.InvariantCulture);
-            html.Append("<td title=\"").Append(WebUtility.HtmlEncode(quota.ResetIso)).Append("\"><meter min=\"0\" max=\"100\" value=\"")
-                .Append(pct).Append("\"></meter>").Append(pct).Append("% <small>")
-                .Append(WebUtility.HtmlEncode(quota.ResetsIn)).Append("</small></td>");
+            double pct = (quota != null && quota.RemainingPct.HasValue) ? Math.Max(0, Math.Min(100, quota.RemainingPct.Value)) : -1;
+            string pctText = pct >= 0 ? pct.ToString("0", CultureInfo.InvariantCulture) + "%" : "—";
+            string sub = (quota != null && !string.IsNullOrWhiteSpace(quota.ResetsIn) && quota.ResetsIn != "--") ? quota.ResetsIn : "—";
+            string color = pct > 50 ? "var(--green)" : pct >= 20 ? "var(--orange)" : pct >= 0 ? "var(--red)" : "var(--track)";
+            double circum = 2.0 * Math.PI * 19.0;
+            double offset = pct >= 0 ? circum * (1.0 - pct / 100.0) : circum;
+            string titleAttr = (quota != null && !string.IsNullOrEmpty(quota.ResetIso)) ? " title=\"" + WebUtility.HtmlEncode(quota.ResetIso) + "\"" : "";
+            html.Append("<div class=\"metric\"").Append(titleAttr).Append("><div class=\"ring-wrap\"><svg viewBox=\"0 0 48 48\"><circle class=\"ring-track\" cx=\"24\" cy=\"24\" r=\"19\"/><circle class=\"ring-val\" cx=\"24\" cy=\"24\" r=\"19\" stroke=\"")
+                .Append(color).Append("\" stroke-dasharray=\"").Append(circum.ToString("0.00", CultureInfo.InvariantCulture))
+                .Append("\" stroke-dashoffset=\"").Append(offset.ToString("0.00", CultureInfo.InvariantCulture))
+                .Append("\"/></svg><div class=\"ring-pct\">").Append(pctText).Append("</div></div><div><div class=\"m-label\">")
+                .Append(WebUtility.HtmlEncode(windowLabel)).Append("</div><div class=\"m-sub").Append(sub == "已重置" ? " reset" : "").Append("\">")
+                .Append(WebUtility.HtmlEncode(sub)).Append("</div></div></div>");
         }
     }
 

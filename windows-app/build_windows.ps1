@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Zero-dependency build & install script for Antigravity Switcher CN (Windows Tray).
     Uses Windows built-in .NET Framework 4.x csc.exe (no Visual Studio, Python, or Node required).
@@ -47,6 +47,7 @@ $sourceFiles = @(
     (Join-Path $ScriptDir "WinCredManager.cs"),
     (Join-Path $ScriptDir "QuotaService.cs"),
     (Join-Path $ScriptDir "SwitcherEngine.cs"),
+    (Join-Path $ScriptDir "AppleUi.cs"),
     (Join-Path $ScriptDir "TrayApp.cs")
 )
 
@@ -57,6 +58,7 @@ foreach ($sf in $sourceFiles) {
 }
 
 $manifestPath = Join-Path $ScriptDir "app.manifest"
+$iconPath = Join-Path $ScriptDir "app.ico"
 $outDir = Split-Path -Parent $OutputPath
 if (-not [string]::IsNullOrWhiteSpace($outDir) -and -not (Test-Path $outDir)) {
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
@@ -93,6 +95,9 @@ $cscArgs = @(
 )
 if (Test-Path $manifestPath) {
     $cscArgs += "/win32manifest:$manifestPath"
+}
+if (Test-Path $iconPath) {
+    $cscArgs += "/win32icon:$iconPath"
 }
 $cscArgs += $sourceFiles
 
@@ -158,6 +163,7 @@ if ($Install) {
                 $sc = $shell.CreateShortcut($lnkPath)
                 $sc.TargetPath = $installedExe
                 $sc.WorkingDirectory = $installDir
+                $sc.IconLocation = "$installedExe,0"
                 $sc.Description = "Antigravity 多账号切换与额度监控（系统托盘版）"
                 $sc.Save()
             } catch {}

@@ -53,6 +53,68 @@ namespace AntigravitySwitcher
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
         }
 
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+        private static readonly UnicodeEncoding StrictUtf16Le = new UnicodeEncoding(false, false, true);
+        private static readonly UnicodeEncoding StrictUtf16Be = new UnicodeEncoding(true, false, true);
+
+        internal static string DecodeCredentialBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+                return "";
+
+            // Respect explicit BOMs first.
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            {
+                try { return StrictUtf8.GetString(bytes, 3, bytes.Length - 3).TrimEnd('\0'); }
+                catch (DecoderFallbackException) { }
+            }
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes.Length % 2 == 0)
+            {
+                try { return StrictUtf16Le.GetString(bytes, 2, bytes.Length - 2).TrimEnd('\0'); }
+                catch (DecoderFallbackException) { }
+            }
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF && bytes.Length % 2 == 0)
+            {
+                try { return StrictUtf16Be.GetString(bytes, 2, bytes.Length - 2).TrimEnd('\0'); }
+                catch (DecoderFallbackException) { }
+            }
+
+            string utf8 = null;
+            bool utf8HasNull = false;
+            try
+            {
+                utf8 = StrictUtf8.GetString(bytes).TrimStart('\uFEFF').TrimEnd('\0');
+                utf8HasNull = utf8.IndexOf('\0') >= 0;
+                if (!utf8HasNull && DecodePayload(utf8) != null)
+                    return utf8;
+            }
+            catch (DecoderFallbackException)
+            {
+                utf8 = null;
+            }
+
+            string utf16 = null;
+            if (bytes.Length >= 2 && bytes.Length % 2 == 0)
+            {
+                try
+                {
+                    utf16 = StrictUtf16Le.GetString(bytes).TrimStart('\uFEFF').TrimEnd('\0');
+                    if (utf16.IndexOf('\0') < 0 && DecodePayload(utf16) != null)
+                        return utf16;
+                }
+                catch (DecoderFallbackException)
+                {
+                    utf16 = null;
+                }
+            }
+
+            if (utf8 != null && !utf8HasNull)
+                return utf8;
+            if (utf16 != null && utf16.IndexOf('\0') < 0)
+                return utf16;
+            return Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF').TrimEnd('\0');
+        }
+
         public static string ReadCredential(string target)
         {
             IntPtr pointer;
@@ -66,13 +128,7 @@ namespace AntigravitySwitcher
                     Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
                 try
                 {
-                    if (bytes.Length >= 2 && bytes.Length % 2 == 0)
-                    {
-                        string unicode = Encoding.Unicode.GetString(bytes).TrimStart('\uFEFF').TrimEnd('\0');
-                        if (unicode.StartsWith(AppConstants.GoKeyringPrefix, StringComparison.Ordinal))
-                            return unicode;
-                    }
-                    return Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF').TrimEnd('\0');
+                    return DecodeCredentialBytes(bytes);
                 }
                 finally
                 {
@@ -152,26 +208,50 @@ namespace AntigravitySwitcher
 
         private static Dictionary<string, object> DecodePayload(string tokenStr)
         {
-            if (string.IsNullOrEmpty(tokenStr) ||
-                !tokenStr.StartsWith(AppConstants.GoKeyringPrefix, StringComparison.Ordinal))
+            bool wasPrefixed;
+            return DecodePayload(tokenStr, out wasPrefixed);
+        }
+
+        internal static Dictionary<string, object> DecodePayload(string tokenStr, out bool wasPrefixed)
+        {
+            wasPrefixed = false;
+            if (string.IsNullOrWhiteSpace(tokenStr))
                 return null;
-            try
+            string trimmed = tokenStr.TrimStart('\uFEFF').Trim();
+            if (trimmed.StartsWith(AppConstants.GoKeyringPrefix, StringComparison.Ordinal))
             {
-                byte[] bytes = Convert.FromBase64String(tokenStr.Substring(AppConstants.GoKeyringPrefix.Length));
-                return JsonHelper.DeserializeDict(Encoding.UTF8.GetString(bytes));
+                wasPrefixed = true;
+                try
+                {
+                    byte[] bytes = Convert.FromBase64String(trimmed.Substring(AppConstants.GoKeyringPrefix.Length));
+                    return JsonHelper.DeserializeDict(Encoding.UTF8.GetString(bytes));
+                }
+                catch (FormatException)
+                {
+                    return null;
+                }
+                catch (ArgumentException)
+                {
+                    return null;
+                }
+                catch (InvalidOperationException)
+                {
+                    return null;
+                }
             }
-            catch (FormatException)
+            if (trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal))
             {
-                return null;
+                return JsonHelper.DeserializeDict(trimmed);
             }
-            catch (ArgumentException)
-            {
-                return null;
-            }
-            catch (InvalidOperationException)
-            {
-                return null;
-            }
+            return null;
+        }
+
+        internal static string EncodePayload(Dictionary<string, object> payload, bool useGoKeyringPrefix)
+        {
+            string json = JsonHelper.Serialize(payload);
+            if (!useGoKeyringPrefix)
+                return json;
+            return AppConstants.GoKeyringPrefix + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
         }
 
         internal static bool TryParseTime(string value, out DateTimeOffset time)
@@ -190,7 +270,14 @@ namespace AntigravitySwitcher
         internal static string TokenEmail(string tokenStr)
         {
             var payload = DecodePayload(tokenStr);
-            return payload == null ? null : JsonHelper.GetString(payload, "id_token_email");
+            if (payload == null)
+                return null;
+            string email = JsonHelper.GetString(payload, "id_token_email");
+            if (string.IsNullOrWhiteSpace(email))
+                email = JsonHelper.GetString(payload, "email");
+            if (string.IsNullOrWhiteSpace(email))
+                email = JsonHelper.GetString(payload, "account_email");
+            return string.IsNullOrWhiteSpace(email) ? null : email.Trim();
         }
 
         private static string RefreshToken(string tokenStr)
@@ -207,7 +294,7 @@ namespace AntigravitySwitcher
                 return default(TokenIdentity);
             var token = JsonHelper.GetDict(payload, "token");
             object identity = Activator.CreateInstance(typeof(TokenIdentity), true);
-            ModelValues.Write(identity, JsonHelper.GetString(payload, "id_token_email"), "Email", "IdTokenEmail");
+            ModelValues.Write(identity, TokenEmail(tokenStr), "Email", "IdTokenEmail");
             if (token != null)
             {
                 ModelValues.Write(identity, JsonHelper.GetString(token, "refresh_token"), "RefreshToken");
@@ -277,7 +364,8 @@ namespace AntigravitySwitcher
         public static string RefreshTokenPayloadIfNeeded(string tokenStr, int minValidSecs, out bool refreshed)
         {
             refreshed = false;
-            var payload = DecodePayload(tokenStr);
+            bool wasPrefixed;
+            var payload = DecodePayload(tokenStr, out wasPrefixed);
             var token = payload == null ? null : JsonHelper.GetDict(payload, "token");
             if (token == null)
                 return tokenStr;
@@ -329,9 +417,8 @@ namespace AntigravitySwitcher
                         if (!string.IsNullOrEmpty(rotated))
                             token["refresh_token"] = rotated;
                         payload["token"] = token;
-                        string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonHelper.Serialize(payload)));
                         refreshed = true;
-                        return AppConstants.GoKeyringPrefix + encoded;
+                        return EncodePayload(payload, wasPrefixed);
                     }
                 }
                 catch (WebException ex)

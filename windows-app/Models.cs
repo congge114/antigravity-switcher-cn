@@ -12,7 +12,7 @@ namespace AntigravitySwitcher
 {
     public static class AppConstants
     {
-        public const string AppVersion = "1.1.0";
+        public const string AppVersion = "1.2.0";
         public const string AppTitle = "Antigravity 账号切换器";
         public const string GitHubRepoUrl = "https://github.com/congge114/antigravity-switcher-cn";
         public const string UpstreamAuthor = "Rick Sanchez (@m4tinbeigi-official)";
@@ -373,11 +373,15 @@ namespace AntigravitySwitcher
     {
         public bool LowRiskMode { get; set; }
         public bool AutoRefresh { get; set; }
+        public string BackdropStyle { get; set; }
+        public string ThemeMode { get; set; }
 
         public AppSettings()
         {
             LowRiskMode = true;
             AutoRefresh = true;
+            BackdropStyle = "liquid";
+            ThemeMode = "dark";
         }
     }
 
@@ -711,7 +715,7 @@ namespace AntigravitySwitcher
                 }
                 if (lastErr != null)
                 {
-                    File.Copy(tmp, path, true);
+                    throw lastErr;
                 }
             }
             finally
@@ -790,14 +794,23 @@ namespace AntigravitySwitcher
     public static class DiagnosticLogger
     {
         private static readonly object LogLock = new object();
-        private static readonly Regex SecretRegex = new Regex(
-            @"(access_token|refresh_token|Bearer\s+|go-keyring-base64:)[^&\s""']+",
+        private static readonly Regex JsonSecretRegex = new Regex(
+            @"(""(?:access_token|refresh_token|id_token|client_secret)""\s*:\s*"")(?:\\.|[^""\\])*("")",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex FormSecretRegex = new Regex(
+            @"((?:access_token|refresh_token|id_token|client_secret)=)[^&\s""']+",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex BearerAndKeyringRegex = new Regex(
+            @"(Bearer\s+|go-keyring-base64:)[^\s""'&]+",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static string Redact(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
-            return SecretRegex.Replace(text, "$1[REDACTED]");
+            string result = JsonSecretRegex.Replace(text, "$1[REDACTED]$2");
+            result = FormSecretRegex.Replace(result, "$1[REDACTED]");
+            result = BearerAndKeyringRegex.Replace(result, "$1[REDACTED]");
+            return result;
         }
 
         public static void LogSwitch(string message)

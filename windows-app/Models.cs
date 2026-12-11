@@ -241,6 +241,8 @@ namespace AntigravitySwitcher
         public QuotaMetric Weekly { get; set; }
         public QuotaMetric Session { get; set; }
         public bool IsSnapshot { get; set; }
+        internal bool Gemini5hFromModelFallback { get; set; }
+        internal bool Claude5hFromModelFallback { get; set; }
 
         public AccountUsage()
         {
@@ -278,6 +280,11 @@ namespace AntigravitySwitcher
             {
                 Daily = Gemini5h.Clone();
                 Session = Gemini5h.Clone();
+            }
+            else if (Daily != null && Daily.ResetSecs > 19800)
+            {
+                Daily = null;
+                Session = null;
             }
             QuotaMetric bestWeekly = null;
             if (GeminiWeekly != null && ClaudeWeekly != null)

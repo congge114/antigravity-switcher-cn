@@ -140,11 +140,13 @@ private struct QuotaDisplay: Equatable {
 }
 
 private struct CachedQuota: Decodable {
+    let name: String?
     let remainingPct: Double?
     let resetsIn: String?
     let resetTime: String?
     let resetISO: String?
 
+    private static let fiveHourMaxSeconds: TimeInterval = 19800
     private static let iso8601 = ISO8601DateFormatter()
     private static let fractionalISO8601: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -153,10 +155,27 @@ private struct CachedQuota: Decodable {
     }()
 
     enum CodingKeys: String, CodingKey {
+        case name
         case remainingPct = "remaining_pct"
         case resetsIn = "resets_in"
         case resetTime = "reset_time"
         case resetISO = "reset_iso"
+    }
+
+    init(name: String? = nil, remainingPct: Double?, resetsIn: String?, resetTime: String?, resetISO: String?) {
+        self.name = name
+        self.remainingPct = remainingPct
+        self.resetsIn = resetsIn
+        self.resetTime = resetTime
+        self.resetISO = resetISO
+    }
+
+    func isWeeklyHorizon(at now: Date) -> Bool {
+        guard let resetISO = resetISO,
+              let target = Self.fractionalISO8601.date(from: resetISO) ?? Self.iso8601.date(from: resetISO),
+              Calendar(identifier: .iso8601).component(.year, from: target) > 1971
+        else { return false }
+        return target.timeIntervalSince(now) > Self.fiveHourMaxSeconds
     }
 
     func display(at now: Date) -> QuotaDisplay? {
@@ -209,14 +228,19 @@ private struct CachedAccount: Decodable {
 
     func row(key: String, email fallbackEmail: String, activeKey: String?, now: Date) -> QuotaAccount {
         let address = email.flatMap { $0.isEmpty || $0 == "Unknown" ? nil : $0 } ?? fallbackEmail
-        let gemini5h = (gemini5h ?? daily)?.display(at: now)
-        let geminiWeekly = geminiWeekly?.display(at: now)
-        let claude5h = claude5h?.display(at: now)
-        let claudeWeekly = (claudeWeekly ?? weekly)?.display(at: now)
+        let rawG5 = gemini5h ?? daily
+        let g5Poisoned = rawG5?.isWeeklyHorizon(at: now) == true
+        let rawC5 = claude5h
+        let c5Poisoned = rawC5?.isWeeklyHorizon(at: now) == true
+        let gemini5hDisplay = g5Poisoned ? nil : rawG5?.display(at: now)
+        let geminiWeeklyDisplay = (geminiWeekly ?? (g5Poisoned ? rawG5 : nil))?.display(at: now)
+        let claude5hDisplay = c5Poisoned ? nil : rawC5?.display(at: now)
+        let fallbackClaudeWeekly = (weekly?.name != "Gemini Weekly" && weekly?.name != "Weekly Limit (Claude & GPT)") ? weekly : nil
+        let claudeWeeklyDisplay = (claudeWeekly ?? (c5Poisoned ? rawC5 : nil) ?? fallbackClaudeWeekly)?.display(at: now)
         return QuotaAccount(
             key: key, email: address, isActive: key == activeKey,
-            isSnapshot: key != activeKey && [gemini5h, geminiWeekly, claude5h, claudeWeekly].contains { $0 != nil },
-            gemini5h: gemini5h, geminiWeekly: geminiWeekly, claude5h: claude5h, claudeWeekly: claudeWeekly
+            isSnapshot: key != activeKey && [gemini5hDisplay, geminiWeeklyDisplay, claude5hDisplay, claudeWeeklyDisplay].contains { $0 != nil },
+            gemini5h: gemini5hDisplay, geminiWeekly: geminiWeeklyDisplay, claude5h: claude5hDisplay, claudeWeekly: claudeWeeklyDisplay
         )
     }
 }

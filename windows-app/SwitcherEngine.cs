@@ -650,18 +650,61 @@ namespace AntigravitySwitcher
             });
             RecordTest(report, ref errors, "PreserveGeminiWeekly", delegate
             {
-                var fresh = new AccountUsage { Gemini5h = new QuotaMetric { RemainingPct = 35 } };
+                DateTime utcNow = DateTime.UtcNow;
+                string iso2h = utcNow.AddHours(2).ToString("o", CultureInfo.InvariantCulture);
+                string iso4h = utcNow.AddHours(4).ToString("o", CultureInfo.InvariantCulture);
+                string iso48h = utcNow.AddHours(48).ToString("o", CultureInfo.InvariantCulture);
+
+                var fresh = new AccountUsage { Gemini5h = new QuotaMetric { RemainingPct = 35, ResetIso = iso2h } };
                 var cached = new AccountUsage
                 {
+                    Gemini5h = new QuotaMetric { RemainingPct = 60, ResetIso = iso2h },
                     GeminiWeekly = new QuotaMetric
                     {
-                        RemainingPct = 62, ResetIso = DateTime.UtcNow.AddHours(20).ToString("o", CultureInfo.InvariantCulture)
+                        RemainingPct = 62, ResetIso = utcNow.AddHours(20).ToString("o", CultureInfo.InvariantCulture)
                     }
                 };
                 QuotaService.PreserveGeminiWeekly(fresh, cached);
                 if (fresh.GeminiWeekly == null || fresh.GeminiWeekly.RemainingPct != 62 ||
                     object.ReferenceEquals(fresh.GeminiWeekly, cached.GeminiWeekly))
                     throw new InvalidOperationException("A future cached weekly quota was not carried forward");
+
+                // Poisoned 5h (>5.5h reset) must be promoted to weekly, preserving valid cached 5h.
+                var poisoned = new AccountUsage
+                {
+                    Gemini5h = new QuotaMetric { RemainingPct = 12, ResetIso = iso48h }
+                };
+                QuotaService.PreserveGeminiWeekly(poisoned, cached);
+                if (poisoned.GeminiWeekly == null || poisoned.GeminiWeekly.RemainingPct != 12 ||
+                    poisoned.Gemini5h == null || poisoned.Gemini5h.RemainingPct != 60)
+                    throw new InvalidOperationException("Weekly horizon leaked into 5h instead of preserving cached 5h");
+
+                // Last-5h-of-week timestamp match must route model-fallback quota to weekly, not 5h.
+                var cachedLast5h = new AccountUsage
+                {
+                    Gemini5h = new QuotaMetric { RemainingPct = 70, ResetIso = iso4h },
+                    GeminiWeekly = new QuotaMetric { RemainingPct = 10, ResetIso = iso2h }
+                };
+                var freshLast5h = new AccountUsage
+                {
+                    Gemini5h = new QuotaMetric { RemainingPct = 5, ResetIso = iso2h },
+                    Gemini5hFromModelFallback = true
+                };
+                QuotaService.PreserveGeminiWeekly(freshLast5h, cachedLast5h);
+                if (freshLast5h.GeminiWeekly == null || freshLast5h.GeminiWeekly.RemainingPct != 5 ||
+                    freshLast5h.Gemini5h == null || freshLast5h.Gemini5h.RemainingPct != 70)
+                    throw new InvalidOperationException("Last-5h weekly reset was not routed to weekly");
+
+                // Freshly reset 100% weekly (empty ResetIso) must not be overwritten by stale cached weekly.
+                var freshReset = new AccountUsage
+                {
+                    Gemini5h = new QuotaMetric { RemainingPct = 100 },
+                    GeminiWeekly = new QuotaMetric { RemainingPct = 100, ResetIso = "" }
+                };
+                QuotaService.PreserveGeminiWeekly(freshReset, cached);
+                if (freshReset.GeminiWeekly == null || freshReset.GeminiWeekly.RemainingPct != 100)
+                    throw new InvalidOperationException("Fresh 100% weekly quota was overwritten by stale cache");
+
                 fresh.Gemini5h.RemainingPct = 100;
                 fresh.GeminiWeekly = null;
                 cached.GeminiWeekly.ResetIso = "";

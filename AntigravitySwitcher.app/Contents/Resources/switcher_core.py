@@ -307,6 +307,72 @@ QUOTA_WINDOWS = {
     'claude_weekly': 'Claude & GPT Weekly',
 }
 
+# A genuine 5-hour quota window never resets more than 5h (+30m clock skew) ahead.
+FIVE_HOUR_WINDOW_MAX_SECS = 19800
+
+def _parse_iso_timestamp(iso_str):
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    try:
+        import datetime
+        dt = datetime.datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+        if dt.year <= 1971:
+            return None
+        return dt.timestamp()
+    except Exception:
+        return None
+
+def _is_weekly_reset_horizon(reset_time):
+    if not reset_time:
+        return False
+    _, _, secs, valid_iso = format_countdown(reset_time)
+    return bool(valid_iso) and secs > FIVE_HOUR_WINDOW_MAX_SECS
+
+def _same_reset_time(iso_a, iso_b, tolerance=120):
+    ta = _parse_iso_timestamp(iso_a)
+    tb = _parse_iso_timestamp(iso_b)
+    return ta is not None and tb is not None and abs(ta - tb) <= tolerance
+
+def sanitize_quota_windows(usage):
+    """Prevent multi-day weekly resets from polluting 5h slots (and auto-heal cached data)."""
+    if not isinstance(usage, dict):
+        return {}
+    cleaned = dict(usage)
+    cleaned.pop('_inferred_5h', None)
+    for family in ('gemini', 'claude'):
+        k5 = f'{family}_5h'
+        kw = f'{family}_weekly'
+        q5 = cleaned.get(k5)
+        if isinstance(q5, dict) and _is_weekly_reset_horizon(q5.get('reset_iso')):
+            if not cleaned.get(kw):
+                promoted = dict(q5, name=QUOTA_WINDOWS[kw])
+                cleaned[kw] = promoted
+            cleaned.pop(k5, None)
+    return cleaned
+
+def merge_usage_windows(primary, fallback):
+    """Fill only missing 4-bucket windows from fallback without overwriting primary."""
+    if not primary:
+        return fallback
+    if not fallback:
+        return primary
+    merged = dict(primary)
+    inferred = set(primary.get('_inferred_5h') or ())
+    fb_inferred = set(fallback.get('_inferred_5h') or ())
+    for key in QUOTA_WINDOWS:
+        if key not in merged and key in fallback:
+            merged[key] = fallback[key]
+            family = key.split('_', 1)[0]
+            if key.endswith('_5h') and family in fb_inferred:
+                inferred.add(family)
+    if inferred:
+        merged['_inferred_5h'] = sorted(inferred)
+    if not merged.get('email') or merged.get('email') == 'Unknown':
+        merged['email'] = fallback.get('email') or merged.get('email') or 'Unknown'
+    merged['pools'] = [merged[k] for k in QUOTA_WINDOWS if k in merged]
+    set_compatibility_quotas(merged)
+    return merged
+
 def quota_data(name, fraction, reset_time):
     countdown, local_reset, secs, iso_dt = format_countdown(reset_time)
     remaining = round(fraction * 100)
@@ -323,12 +389,13 @@ def quota_data(name, fraction, reset_time):
 def grouped_quota_candidates(groups, *, id_key, fraction_key, reset_key):
     candidates = {}
     for group in groups:
-        name = (group.get('name') or '').lower()
+        name = (group.get('name') or group.get('displayName') or '').lower()
         for bucket in group.get('buckets', []):
-            bucket_id = (bucket.get(id_key) or '').lower()
+            bucket_id = (bucket.get(id_key) or bucket.get('bucketId') or bucket.get('id') or '').lower()
+            bucket_name = (bucket.get('name') or bucket.get('displayName') or '').lower()
             if 'gemini' in bucket_id:
                 family = 'gemini'
-            elif '3p' in bucket_id:
+            elif '3p' in bucket_id or 'claude' in bucket_id or 'gpt' in bucket_id:
                 family = 'claude'
             elif 'gemini' in name:
                 family = 'gemini'
@@ -336,7 +403,13 @@ def grouped_quota_candidates(groups, *, id_key, fraction_key, reset_key):
                 family = 'claude'
             else:
                 continue
-            window = 'weekly' if 'weekly' in bucket_id else bucket.get('window')
+            raw_window = (bucket.get('window') or '').lower()
+            if 'weekly' in bucket_id or 'week' in raw_window or 'week' in bucket_name:
+                window = 'weekly'
+            elif '5h' in bucket_id or raw_window == '5h' or 'five hour' in bucket_name or '5 hour' in bucket_name:
+                window = '5h'
+            else:
+                window = raw_window
             period = f'{family}_{window}'
             fraction = bucket.get(fraction_key)
             if period in QUOTA_WINDOWS and type(fraction) in (int, float) and 0 <= fraction <= 1:
@@ -350,6 +423,9 @@ def tightest_quota(candidates, name):
 def set_compatibility_quotas(usage):
     if 'gemini_5h' in usage:
         usage['daily'] = usage['session'] = usage['gemini_5h']
+    elif isinstance(usage.get('daily'), dict) and _is_weekly_reset_horizon(usage['daily'].get('reset_iso')):
+        usage.pop('daily', None)
+        usage.pop('session', None)
     weekly = [usage[key] for key in ('gemini_weekly', 'claude_weekly') if usage.get(key)]
     if weekly:
         usage['weekly'] = min(weekly, key=lambda quota: (quota['remaining_pct'], not quota.get('reset_iso')))
@@ -396,17 +472,17 @@ def fetch_active_usage_via_cli(known_email=None):
             kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
         result = subprocess.run(
             cmd,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True, **kwargs
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25, check=True, **kwargs
         )
         data = json.loads(result.stdout)['command']['data']
         candidates = grouped_quota_candidates(
             data['groups'], id_key='id', fraction_key='remaining_fraction', reset_key='reset_time',
         )
-        if not QUOTA_WINDOWS.keys() <= candidates.keys():
+        if not candidates:
             return None
-        usage = {key: tightest_quota(candidates[key], name) for key, name in QUOTA_WINDOWS.items()}
+        usage = {key: tightest_quota(candidates[key], name) for key, name in QUOTA_WINDOWS.items() if key in candidates}
         usage.update(email=known_email or data.get('email') or 'Unknown', tier='Antigravity Free',
-                     pools=list(usage.values()))
+                     pools=[usage[k] for k in QUOTA_WINDOWS if k in usage])
         set_compatibility_quotas(usage)
         return usage
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
@@ -552,19 +628,39 @@ def fetch_antigravity_usage(token_str, known_email=None, *, deadline=None):
                     weekly_candidates.append(candidate)
                 elif window == '5h':
                     daily_candidates.append(candidate)
-        daily_candidates.extend((pool['rem'], pool['reset_time']) for pool in pools_map.values())
+        for pool in pools_map.values():
+            cand = (pool['rem'], pool['reset_time'])
+            if _is_weekly_reset_horizon(pool['reset_time']):
+                weekly_candidates.append(cand)
+            else:
+                daily_candidates.append(cand)
 
         candidates = grouped_quota_candidates(
             groups, id_key='bucketId', fraction_key='remainingFraction', reset_key='resetTime',
         )
-        for period, categories in (
-            ('gemini_5h', ('Gemini (Pro & Flash)',)),
-            ('claude_5h', ('Claude 4.6 (Sonnet & Opus)', 'GPT-OSS 120B')),
+        inferred_5h = []
+        for family, categories in (
+            ('gemini', ('Gemini (Pro & Flash)',)),
+            ('claude', ('Claude 4.6 (Sonnet & Opus)', 'GPT-OSS 120B')),
         ):
-            if period not in candidates:
-                model_pools = [pools_map[cat] for cat in categories if cat in pools_map]
-                if model_pools:
-                    candidates[period] = [(pool['rem'], pool['reset_time']) for pool in model_pools]
+            model_pools = [pools_map[cat] for cat in categories if cat in pools_map]
+            if not model_pools:
+                continue
+            weekly_pools = []
+            short_pools = []
+            for pool in model_pools:
+                cand = (pool['rem'], pool['reset_time'])
+                if _is_weekly_reset_horizon(pool['reset_time']):
+                    weekly_pools.append(cand)
+                else:
+                    short_pools.append(cand)
+            kw = f'{family}_weekly'
+            k5 = f'{family}_5h'
+            if weekly_pools and kw not in candidates:
+                candidates[kw] = weekly_pools
+            if short_pools and k5 not in candidates:
+                candidates[k5] = short_pools
+                inferred_5h.append(family)
 
         daily = (tightest_quota(daily_candidates, '5h Limit') if daily_candidates
                  else quota_data('Daily Limit (Gemini)', 1.0, None))
@@ -580,6 +676,8 @@ def fetch_antigravity_usage(token_str, known_email=None, *, deadline=None):
         }
         usage.update({key: tightest_quota(candidates[key], name)
                       for key, name in QUOTA_WINDOWS.items() if key in candidates})
+        if inferred_5h:
+            usage['_inferred_5h'] = inferred_5h
         set_compatibility_quotas(usage)
         return usage
     except Exception as e:
@@ -1178,13 +1276,17 @@ def tokens_same_account(curr_token, saved_token, saved_email=None):
     return False
 
 def recalculate_cached_usage(usage_obj):
-    usage = usage_obj.copy()
-    if not usage.get('gemini_5h') and usage_percentage(usage.get('daily'), 'Daily Limit (Gemini)') is not None:
+    usage = sanitize_quota_windows(usage_obj)
+    if (not usage.get('gemini_5h')
+            and usage_percentage(usage.get('daily'), 'Daily Limit (Gemini)') is not None
+            and not _is_weekly_reset_horizon((usage.get('daily') or {}).get('reset_iso'))):
         q = dict(usage['daily'])
         q['remaining_pct'] = round(q['remaining_pct'])
         q['used_pct'] = max(0, min(100, 100 - q['remaining_pct']))
         usage['gemini_5h'] = q
-    if not usage.get('claude_weekly') and usage_percentage(usage.get('weekly'), 'Weekly Limit (Claude & GPT)') is not None:
+    if (not usage.get('claude_weekly')
+            and usage_percentage(usage.get('weekly'), 'Weekly Limit (Claude & GPT)') is not None
+            and (usage.get('weekly') or {}).get('name') != 'Gemini Weekly'):
         q = dict(usage['weekly'])
         q['remaining_pct'] = round(q['remaining_pct'])
         q['used_pct'] = max(0, min(100, 100 - q['remaining_pct']))
@@ -1255,6 +1357,8 @@ def merge_usage_cache(active_key, unsaved_token_hash, checked_at, updates, *, wa
                 if fetched >= fetched_at.get(key, 0):
                     if token_hash is None or token_hash == cache.get('unsaved_token_hash'):
                         usage = preserve_gemini_weekly(usage, accounts.get(key, {}))
+                    else:
+                        usage = sanitize_quota_windows(usage)
                     accounts[key] = usage
                     fetched_at[key] = fetched
                     if token_hash is not None:
@@ -1304,24 +1408,83 @@ def has_cached_quota(usage):
             or usage_percentage(usage.get('weekly'), 'Weekly Limit (Claude & GPT)') is not None)
 
 def preserve_gemini_weekly(usage, cached):
-    if usage.get('gemini_weekly'):
+    """Preserve missing 5h/weekly windows from cache without cross-contaminating 5h and weekly."""
+    if not isinstance(usage, dict):
         return usage
-    quota = cached.get('gemini_weekly')
-    pct = usage_percentage(quota)
-    if pct is not None:
-        countdown, reset_time, seconds, iso = format_countdown(quota.get('reset_iso'))
-        if seconds > 0:
-            usage = dict(usage, gemini_weekly=dict(quota, resets_in=countdown, reset_time=reset_time,
-                                                 reset_secs=seconds, reset_iso=iso))
-            set_compatibility_quotas(usage)
-        elif not iso and round(pct) >= 100:
-            g5 = usage_percentage(usage.get('gemini_5h'))
-            if g5 is None or round(g5) >= 100:
-                usage = dict(usage, gemini_weekly=dict(quota, remaining_pct=100, used_pct=0,
-                                                     resets_in=countdown, reset_time=reset_time,
-                                                     reset_secs=0, reset_iso=''))
-                set_compatibility_quotas(usage)
-    return usage
+    inferred_5h = set(usage.get('_inferred_5h') or ())
+    updated = sanitize_quota_windows(usage)
+    cached_clean = sanitize_quota_windows(cached) if isinstance(cached, dict) else {}
+
+    # Last-5h-of-week guard: if HTTP fetchAvailableModels returned a <=5.5h reset
+    # whose timestamp matches cached weekly (and not cached 5h), route it to weekly.
+    for family in ('gemini', 'claude'):
+        if family not in inferred_5h:
+            continue
+        k5 = f'{family}_5h'
+        kw = f'{family}_weekly'
+        q5 = updated.get(k5)
+        cw = cached_clean.get(kw)
+        c5 = cached_clean.get(k5)
+        if (isinstance(q5, dict) and not updated.get(kw)
+                and isinstance(cw, dict) and _same_reset_time(q5.get('reset_iso'), cw.get('reset_iso'))
+                and not _same_reset_time(q5.get('reset_iso'), (c5 or {}).get('reset_iso'))):
+            updated[kw] = dict(q5, name=QUOTA_WINDOWS[kw])
+            updated.pop(k5, None)
+
+    changed = False
+    for family in ('gemini', 'claude'):
+        k5 = f'{family}_5h'
+        kw = f'{family}_weekly'
+
+        # Preserve missing weekly window from cache
+        if not updated.get(kw):
+            quota = cached_clean.get(kw)
+            pct = usage_percentage(quota)
+            if pct is not None:
+                countdown, reset_time, seconds, iso = format_countdown(quota.get('reset_iso'))
+                if seconds > 0:
+                    updated[kw] = dict(quota, resets_in=countdown, reset_time=reset_time,
+                                       reset_secs=seconds, reset_iso=iso)
+                    changed = True
+                elif iso and seconds <= 0:
+                    q5_pct = usage_percentage(updated.get(k5))
+                    if q5_pct is None or round(q5_pct) >= 100:
+                        updated[kw] = dict(quota, remaining_pct=100, used_pct=0,
+                                           resets_in='已重置', reset_time=reset_time,
+                                           reset_secs=0, reset_iso=iso)
+                        changed = True
+                elif not iso and round(pct) >= 100:
+                    q5_pct = usage_percentage(updated.get(k5))
+                    if q5_pct is None or round(q5_pct) >= 100:
+                        updated[kw] = dict(quota, remaining_pct=100, used_pct=0,
+                                           resets_in=countdown, reset_time=reset_time,
+                                           reset_secs=0, reset_iso='')
+                        changed = True
+
+        # Preserve missing 5h window from cache (when HTTP only saw the tighter weekly window)
+        if not updated.get(k5):
+            quota = cached_clean.get(k5)
+            pct = usage_percentage(quota)
+            if pct is not None:
+                countdown, reset_time, seconds, iso = format_countdown(quota.get('reset_iso'))
+                if seconds > 0:
+                    updated[k5] = dict(quota, resets_in=countdown, reset_time=reset_time,
+                                       reset_secs=seconds, reset_iso=iso)
+                    changed = True
+                elif iso and seconds <= 0:
+                    updated[k5] = dict(quota, remaining_pct=100, used_pct=0,
+                                       resets_in='已重置', reset_time=reset_time,
+                                       reset_secs=0, reset_iso=iso)
+                    changed = True
+                elif not iso and round(pct) >= 100:
+                    updated[k5] = dict(quota, remaining_pct=100, used_pct=0,
+                                       resets_in=countdown, reset_time=reset_time,
+                                       reset_secs=0, reset_iso='')
+                    changed = True
+
+    if changed or inferred_5h:
+        set_compatibility_quotas(updated)
+    return updated
 
 def fresh_cached_quota(cache, key, usage):
     fetched = cache.get('fetched_at', {}).get(key, 0)
@@ -1358,6 +1521,9 @@ def collect_all_accounts_usage(force_refresh=False, low_risk=None):
                 email = cached_email
             usage = fetch_active_usage_via_cli(known_email=email)
             if usage:
+                if not (QUOTA_WINDOWS.keys() <= usage.keys()):
+                    http_usage = fetch_antigravity_usage(token, known_email=email)
+                    usage = merge_usage_windows(usage, http_usage)
                 return key, usage if get_current_keychain_token() == token else None, fetched
         return key, fetch_antigravity_usage(token, known_email=email), fetched
 
@@ -1417,10 +1583,11 @@ def snapshot_active_account(allow_cli=True, max_age_secs=180, http_timeout=1.5):
         else:
             fetched = time.time()
             usage = fetch_active_usage_via_cli(known_email=email) if allow_cli else None
-            if not usage:
-                usage = fetch_antigravity_usage(
+            if not usage or not (QUOTA_WINDOWS.keys() <= usage.keys()):
+                http_usage = fetch_antigravity_usage(
                     token, known_email=email, deadline=time.monotonic() + http_timeout,
                 )
+                usage = merge_usage_windows(usage, http_usage)
         if usage and has_cached_quota(usage) and get_current_keychain_token() == token:
             merge_usage_cache(key, unsaved_token_hash, checked_at,
                               {key: (usage, fetched, unsaved_token_hash)})
@@ -1466,7 +1633,7 @@ def print_usage_json(force_refresh=False, query_all=False, active_only=False):
 def open_claude_usage_window(target_key=None, force_refresh=False, open_browser=True):
     """Fetch usage and open the native macOS popup window (or browser fallback)."""
     all_data, active_key = collect_all_accounts_usage(force_refresh=force_refresh)
-    all_data = {key: usage for key, usage in all_data.items() if usage.get('daily')}
+    all_data = {key: usage for key, usage in all_data.items() if has_cached_quota(usage)}
 
     if not all_data:
         ui_alert("错误", "无法获取 Antigravity 额度，请检查网络连接或先登录 Antigravity。", is_critical=True)

@@ -15,6 +15,7 @@ namespace AntigravitySwitcher
     {
         private const int CacheVersion = 2;
         private const int LocalCacheAgeSeconds = 45;
+        private const int FiveHourWindowMaxSeconds = 19800;
         private const string CodeAssistUrl = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
         private const string CacheMutex = @"Local\AntigravitySwitcherCN_UsageCache";
 
@@ -383,9 +384,7 @@ namespace AntigravitySwitcher
                 {
                     if (pair.Value == null || !pair.Value.HasAnyQuota)
                         continue;
-                    var entry = Child(accounts, pair.Key) ?? new Dictionary<string, object>();
-                    foreach (var field in pair.Value.ToCacheDict())
-                        entry[field.Key] = field.Value;
+                    var entry = pair.Value.ToCacheDict();
                     entry["updated_at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                     accounts[pair.Key] = entry;
                     fetchedAt[pair.Key] = nowUnix;
@@ -484,8 +483,57 @@ namespace AntigravitySwitcher
             metric.ResetIso = cleanIso;
         }
 
+        private static bool IsWeeklyResetHorizon(string resetIso, DateTimeOffset now)
+        {
+            DateTimeOffset reset;
+            if (string.IsNullOrWhiteSpace(resetIso) || !WinCredManager.TryParseTime(resetIso, out reset))
+                return false;
+            return reset.Year > 1971 && (reset - now).TotalSeconds > FiveHourWindowMaxSeconds;
+        }
+
+        private static bool SameResetTime(string isoA, string isoB, double toleranceSeconds)
+        {
+            DateTimeOffset a;
+            DateTimeOffset b;
+            if (string.IsNullOrWhiteSpace(isoA) || string.IsNullOrWhiteSpace(isoB))
+                return false;
+            if (!WinCredManager.TryParseTime(isoA, out a) || !WinCredManager.TryParseTime(isoB, out b))
+                return false;
+            return a.Year > 1971 && b.Year > 1971 && Math.Abs((a - b).TotalSeconds) <= toleranceSeconds;
+        }
+
+        internal static void SanitizeUsageWindows(AccountUsage usage, DateTime now)
+        {
+            if (usage == null)
+                return;
+            var nowOffset = new DateTimeOffset(now);
+            if (usage.Gemini5h != null && IsWeeklyResetHorizon(usage.Gemini5h.ResetIso, nowOffset))
+            {
+                if (usage.GeminiWeekly == null)
+                {
+                    var promoted = usage.Gemini5h.Clone();
+                    promoted.Name = "Gemini Weekly";
+                    usage.GeminiWeekly = promoted;
+                }
+                usage.Gemini5h = null;
+                usage.Gemini5hFromModelFallback = false;
+            }
+            if (usage.Claude5h != null && IsWeeklyResetHorizon(usage.Claude5h.ResetIso, nowOffset))
+            {
+                if (usage.ClaudeWeekly == null)
+                {
+                    var promoted = usage.Claude5h.Clone();
+                    promoted.Name = "Claude & GPT Weekly";
+                    usage.ClaudeWeekly = promoted;
+                }
+                usage.Claude5h = null;
+                usage.Claude5hFromModelFallback = false;
+            }
+        }
+
         private static void Recalculate(AccountUsage usage, DateTime now)
         {
+            SanitizeUsageWindows(usage, now);
             RecalculateMetric(usage.Gemini5h, now);
             RecalculateMetric(usage.GeminiWeekly, now);
             RecalculateMetric(usage.Claude5h, now);
@@ -578,13 +626,13 @@ namespace AntigravitySwitcher
                     Task<string> stdout = process.StandardOutput.ReadToEndAsync();
                     Task<string> stderr = process.StandardError.ReadToEndAsync();
                     var elapsed = Stopwatch.StartNew();
-                    if (!process.WaitForExit(12000))
+                    if (!process.WaitForExit(25000))
                     {
                         try { process.Kill(); }
                         catch (InvalidOperationException) { }
                         return null;
                     }
-                    int remaining = Math.Max(0, 12000 - (int)elapsed.ElapsedMilliseconds);
+                    int remaining = Math.Max(0, 25000 - (int)elapsed.ElapsedMilliseconds);
                     if (!Task.WaitAll(new Task[] { stdout, stderr }, remaining) || process.ExitCode != 0)
                         return null;
                     var root = JsonHelper.DeserializeDict(stdout.Result);
@@ -636,20 +684,22 @@ namespace AntigravitySwitcher
             {
                 var bucket = Dictionary(value);
                 if (bucket != null)
-                    ApplyBucket(usage, bucket, hint, true);
+                    ApplyBucket(usage, bucket, hint, false);
             }
         }
 
-        private static void ApplyBucket(AccountUsage usage, Dictionary<string, object> bucket, string hint, bool replace)
+        private static void ApplyBucket(AccountUsage usage, Dictionary<string, object> bucket, string hint, bool fromModelFallback)
         {
-            string name = FirstString(bucket, "displayName", "label", "name", "title", "id", "modelId");
-            string bucketId = FirstString(bucket, "id", "modelId").ToLowerInvariant();
+            if (fromModelFallback && ReadFlag(bucket, false, "isInternal"))
+                return;
+            string name = FirstString(bucket, "displayName", "label", "name", "title", "bucketId", "id", "modelId");
+            string bucketId = FirstString(bucket, "bucketId", "id", "modelId").ToLowerInvariant();
             string family = (hint + " " + name + " " + bucketId + " " + FirstString(bucket, "model", "modelFamily")).ToLowerInvariant();
             bool claude = family.Contains("claude") || family.Contains("anthropic") || bucketId.Contains("3p") || family.Contains("gpt");
             if (!claude && !family.Contains("gemini") && !family.Contains("flash") && !family.Contains("pro"))
                 return;
             string window = (FirstString(bucket, "window", "windowType", "windowLabel", "period", "duration", "tokenType") +
-                " " + name + " " + hint).ToLowerInvariant();
+                " " + bucketId + " " + name + " " + hint).ToLowerInvariant();
             bool weekly = window.Contains("week") || window.Contains("7d") || window.Contains("7-day") ||
                 window.Contains("168h") || window.Contains("周");
             double duration;
@@ -677,28 +727,53 @@ namespace AntigravitySwitcher
                     return;
                 remaining = 100 - remaining;
             }
+            string resetIso = FirstString(details, "resetTime", "resetAt", "resetIso", "reset_iso", "reset_time");
+            if (string.IsNullOrEmpty(resetIso))
+                resetIso = FirstString(bucket, "resetTime", "resetAt", "resetIso", "reset_iso", "reset_time");
+            if (fromModelFallback)
+            {
+                string modelKey = (hint ?? "").ToLowerInvariant();
+                if ((modelKey.Contains("preview") || modelKey.Contains("tab_")) &&
+                    remaining >= 99.9 && string.IsNullOrEmpty(resetIso))
+                    return;
+                if (!weekly && IsWeeklyResetHorizon(resetIso, DateTimeOffset.UtcNow))
+                    weekly = true;
+            }
             var metric = new QuotaMetric
             {
-                Name = string.IsNullOrEmpty(name) ? (claude ? "Claude" : "Gemini") : name,
+                Name = claude ? (weekly ? "Claude & GPT Weekly" : "Claude & GPT 5h")
+                    : (weekly ? "Gemini Weekly" : "Gemini 5h"),
                 RemainingPct = (int)Math.Round(Math.Max(0, Math.Min(100, remaining))),
-                ResetIso = FirstString(details, "resetTime", "resetAt", "resetIso", "reset_iso", "reset_time")
+                ResetIso = resetIso
             };
-            if (string.IsNullOrEmpty(metric.ResetIso))
-                metric.ResetIso = FirstString(bucket, "resetTime", "resetAt", "resetIso", "reset_iso", "reset_time");
             metric.UsedPct = 100 - metric.RemainingPct;
 
             QuotaMetric old = claude ? (weekly ? usage.ClaudeWeekly : usage.Claude5h) :
                 (weekly ? usage.GeminiWeekly : usage.Gemini5h);
-            if (old != null && (!replace || old.RemainingPct < metric.RemainingPct))
-                return;
+            if (old != null)
+            {
+                double oldPct = old.RemainingPct.HasValue ? old.RemainingPct.Value : 100.0;
+                double newPct = metric.RemainingPct.HasValue ? metric.RemainingPct.Value : 100.0;
+                if (oldPct < newPct || (Math.Abs(oldPct - newPct) < 0.001 &&
+                    (!string.IsNullOrEmpty(old.ResetIso) || string.IsNullOrEmpty(metric.ResetIso))))
+                    return;
+            }
             if (claude && weekly)
                 usage.ClaudeWeekly = metric;
             else if (claude)
+            {
                 usage.Claude5h = metric;
+                if (fromModelFallback)
+                    usage.Claude5hFromModelFallback = true;
+            }
             else if (weekly)
                 usage.GeminiWeekly = metric;
             else
+            {
                 usage.Gemini5h = metric;
+                if (fromModelFallback)
+                    usage.Gemini5hFromModelFallback = true;
+            }
         }
 
         private static Dictionary<string, object> PostJson(string action, string accessToken, int timeoutMs,
@@ -806,37 +881,107 @@ namespace AntigravitySwitcher
                 {
                     var bucket = Child(data, key);
                     if (bucket != null)
-                        ApplyBucket(usage, bucket, key, true);
+                        ApplyBucket(usage, bucket, key, false);
                 }
             }
             var modelMap = Child(models, "models");
             if (modelMap != null)
             {
+                var modelUsage = new AccountUsage { Email = knownEmail };
                 foreach (var pair in modelMap)
                 {
                     var model = Dictionary(pair.Value);
                     if (model != null && Child(model, "quotaInfo") != null)
-                        ApplyBucket(usage, model, pair.Key, false);
+                        ApplyBucket(modelUsage, model, pair.Key, true);
                 }
+                usage = MergeWindows(usage, modelUsage);
             }
             if (string.IsNullOrEmpty(usage.Tier) && models != null)
                 usage.Tier = FirstString(models, "tier", "plan", "subscriptionTier");
             return FinishUsage(usage);
         }
 
+        private static QuotaMetric PreserveWindowFromCache(QuotaMetric cachedMetric, QuotaMetric sibling5h, bool isWeekly, DateTime now)
+        {
+            if (cachedMetric == null || !cachedMetric.RemainingPct.HasValue)
+                return null;
+            var copy = cachedMetric.Clone();
+            DateTimeOffset cachedReset;
+            bool hasReset = WinCredManager.TryParseTime(copy.ResetIso, out cachedReset) && cachedReset.Year > 1971;
+            if (hasReset)
+            {
+                if (cachedReset > new DateTimeOffset(now))
+                {
+                    RecalculateMetric(copy, now);
+                    return copy;
+                }
+                if (!isWeekly || sibling5h == null || !sibling5h.RemainingPct.HasValue || sibling5h.RemainingPct.Value >= 100)
+                {
+                    RecalculateMetric(copy, now);
+                    return copy;
+                }
+                return null;
+            }
+            if (cachedMetric.RemainingPct.Value >= 100 &&
+                (!isWeekly || sibling5h == null || !sibling5h.RemainingPct.HasValue || sibling5h.RemainingPct.Value >= 100))
+                return copy;
+            return null;
+        }
+
         public static void PreserveGeminiWeekly(AccountUsage fresh, AccountUsage cached)
         {
-            if (fresh == null || cached == null || cached.GeminiWeekly == null)
+            if (fresh == null)
                 return;
-            DateTimeOffset cachedReset;
-            bool futureReset = WinCredManager.TryParseTime(cached.GeminiWeekly.ResetIso, out cachedReset) &&
-                cachedReset > DateTimeOffset.UtcNow;
-            bool unused = fresh.Gemini5h != null && fresh.Gemini5h.RemainingPct >= 100 &&
-                cached.GeminiWeekly.RemainingPct >= 100;
-            if ((!futureReset && !unused) || (fresh.GeminiWeekly != null &&
-                !string.IsNullOrWhiteSpace(fresh.GeminiWeekly.ResetIso)))
+            DateTime now = DateTime.UtcNow;
+            SanitizeUsageWindows(fresh, now);
+            if (cached == null)
+            {
+                fresh.SyncCompatibilityQuotas();
                 return;
-            fresh.GeminiWeekly = cached.GeminiWeekly.Clone();
+            }
+            var cachedClean = new AccountUsage
+            {
+                Email = cached.Email,
+                Gemini5h = cached.Gemini5h != null ? cached.Gemini5h.Clone() : null,
+                GeminiWeekly = cached.GeminiWeekly != null ? cached.GeminiWeekly.Clone() : null,
+                Claude5h = cached.Claude5h != null ? cached.Claude5h.Clone() : null,
+                ClaudeWeekly = cached.ClaudeWeekly != null ? cached.ClaudeWeekly.Clone() : null
+            };
+            SanitizeUsageWindows(cachedClean, now);
+
+            // Last-5h-of-week guard: route model-fallback <=5.5h reset to weekly if it matches cached weekly timestamp.
+            if (fresh.Gemini5hFromModelFallback && fresh.Gemini5h != null && fresh.GeminiWeekly == null &&
+                cachedClean.GeminiWeekly != null &&
+                SameResetTime(fresh.Gemini5h.ResetIso, cachedClean.GeminiWeekly.ResetIso, 120) &&
+                !SameResetTime(fresh.Gemini5h.ResetIso, cachedClean.Gemini5h != null ? cachedClean.Gemini5h.ResetIso : null, 120))
+            {
+                var moved = fresh.Gemini5h.Clone();
+                moved.Name = "Gemini Weekly";
+                fresh.GeminiWeekly = moved;
+                fresh.Gemini5h = null;
+                fresh.Gemini5hFromModelFallback = false;
+            }
+            if (fresh.Claude5hFromModelFallback && fresh.Claude5h != null && fresh.ClaudeWeekly == null &&
+                cachedClean.ClaudeWeekly != null &&
+                SameResetTime(fresh.Claude5h.ResetIso, cachedClean.ClaudeWeekly.ResetIso, 120) &&
+                !SameResetTime(fresh.Claude5h.ResetIso, cachedClean.Claude5h != null ? cachedClean.Claude5h.ResetIso : null, 120))
+            {
+                var moved = fresh.Claude5h.Clone();
+                moved.Name = "Claude & GPT Weekly";
+                fresh.ClaudeWeekly = moved;
+                fresh.Claude5h = null;
+                fresh.Claude5hFromModelFallback = false;
+            }
+
+            if (fresh.GeminiWeekly == null)
+                fresh.GeminiWeekly = PreserveWindowFromCache(cachedClean.GeminiWeekly, fresh.Gemini5h, true, now);
+            if (fresh.Gemini5h == null)
+                fresh.Gemini5h = PreserveWindowFromCache(cachedClean.Gemini5h, null, false, now);
+            if (fresh.ClaudeWeekly == null)
+                fresh.ClaudeWeekly = PreserveWindowFromCache(cachedClean.ClaudeWeekly, fresh.Claude5h, true, now);
+            if (fresh.Claude5h == null)
+                fresh.Claude5h = PreserveWindowFromCache(cachedClean.Claude5h, null, false, now);
+
             fresh.SyncCompatibilityQuotas();
         }
 
@@ -1066,9 +1211,17 @@ namespace AntigravitySwitcher
         {
             if (usage == null || additional == null)
                 return usage ?? additional;
-            usage.Gemini5h = usage.Gemini5h ?? additional.Gemini5h;
+            if (usage.Gemini5h == null && additional.Gemini5h != null)
+            {
+                usage.Gemini5h = additional.Gemini5h;
+                usage.Gemini5hFromModelFallback = additional.Gemini5hFromModelFallback;
+            }
             usage.GeminiWeekly = usage.GeminiWeekly ?? additional.GeminiWeekly;
-            usage.Claude5h = usage.Claude5h ?? additional.Claude5h;
+            if (usage.Claude5h == null && additional.Claude5h != null)
+            {
+                usage.Claude5h = additional.Claude5h;
+                usage.Claude5hFromModelFallback = additional.Claude5hFromModelFallback;
+            }
             usage.ClaudeWeekly = usage.ClaudeWeekly ?? additional.ClaudeWeekly;
             if (string.IsNullOrWhiteSpace(usage.Tier))
                 usage.Tier = additional.Tier;

@@ -12,7 +12,7 @@ namespace AntigravitySwitcher
 {
     public static class AppConstants
     {
-        public const string AppVersion = "1.2.0";
+        public const string AppVersion = "1.2.1";
         public const string AppTitle = "Antigravity 账号切换器";
         public const string GitHubRepoUrl = "https://github.com/congge114/antigravity-switcher-cn";
         public const string UpstreamAuthor = "Rick Sanchez (@m4tinbeigi-official)";
@@ -241,6 +241,8 @@ namespace AntigravitySwitcher
         public QuotaMetric Weekly { get; set; }
         public QuotaMetric Session { get; set; }
         public bool IsSnapshot { get; set; }
+        internal bool Gemini5hFromModelFallback { get; set; }
+        internal bool Claude5hFromModelFallback { get; set; }
 
         public AccountUsage()
         {
@@ -278,6 +280,11 @@ namespace AntigravitySwitcher
             {
                 Daily = Gemini5h.Clone();
                 Session = Gemini5h.Clone();
+            }
+            else if (Daily != null && Daily.ResetSecs > 19800)
+            {
+                Daily = null;
+                Session = null;
             }
             QuotaMetric bestWeekly = null;
             if (GeminiWeekly != null && ClaudeWeekly != null)

@@ -339,7 +339,7 @@ namespace AntigravitySwitcher
 
         private void UpdateTray()
         {
-            double? activePct = snapshot.ActiveMin5hPct();
+            double? activePct = snapshot.ActiveGemini5hPct();
             double percent = activePct.HasValue ? activePct.Value : 100.0;
             Icon replacement = BuildTrayIcon(percent);
             Icon old = image;

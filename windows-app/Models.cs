@@ -12,7 +12,7 @@ namespace AntigravitySwitcher
 {
     public static class AppConstants
     {
-        public const string AppVersion = "1.2.1";
+        public const string AppVersion = "1.2.2";
         public const string AppTitle = "Antigravity 账号切换器";
         public const string GitHubRepoUrl = "https://github.com/congge114/antigravity-switcher-cn";
         public const string UpstreamAuthor = "Rick Sanchez (@m4tinbeigi-official)";
@@ -465,6 +465,18 @@ namespace AntigravitySwitcher
             LowRiskMode = true;
             ActiveKey = null;
             Accounts = new List<QuotaAccountView>();
+        }
+
+        public double? ActiveGemini5hPct()
+        {
+            for (int i = 0; i < Accounts.Count; i++)
+            {
+                if (Accounts[i].IsActive)
+                {
+                    return Accounts[i].Gemini5h != null ? Accounts[i].Gemini5h.RemainingPct : null;
+                }
+            }
+            return null;
         }
 
         public double? ActiveMin5hPct()

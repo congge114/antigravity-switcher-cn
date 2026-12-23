@@ -463,6 +463,18 @@ namespace AntigravitySwitcher
             Accounts = new List<QuotaAccountView>();
         }
 
+        public double? ActiveGemini5hPct()
+        {
+            for (int i = 0; i < Accounts.Count; i++)
+            {
+                if (Accounts[i].IsActive)
+                {
+                    return Accounts[i].Gemini5h != null ? Accounts[i].Gemini5h.RemainingPct : null;
+                }
+            }
+            return null;
+        }
+
         public double? ActiveMin5hPct()
         {
             for (int i = 0; i < Accounts.Count; i++)

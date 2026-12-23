@@ -559,8 +559,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
 
     private func activeRemainingPct(from snapshot: UsageSnapshot) -> Double? {
         guard let active = snapshot.accounts.first(where: \.isActive) else { return nil }
-        let values = [active.gemini5h?.pct, active.claude5h?.pct].compactMap { $0 }
-        return values.min()
+        return active.gemini5h?.pct
     }
 
     private func statusToolTip(from snapshot: UsageSnapshot) -> String {

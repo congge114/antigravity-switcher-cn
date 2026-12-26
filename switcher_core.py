@@ -1490,7 +1490,7 @@ def fresh_cached_quota(cache, key, usage):
     fetched = cache.get('fetched_at', {}).get(key, 0)
     return isinstance(fetched, (int, float)) and time.time() - fetched < 45 and has_cached_quota(usage)
 
-def collect_all_accounts_usage(force_refresh=False, low_risk=None):
+def collect_all_accounts_usage(force_refresh=False, low_risk=None, live=None):
     """Return quota data for all saved accounts and the current account key."""
     use_settings = low_risk is None
     if use_settings:
@@ -1525,6 +1525,8 @@ def collect_all_accounts_usage(force_refresh=False, low_risk=None):
                     http_usage = fetch_antigravity_usage(token, known_email=email)
                     usage = merge_usage_windows(usage, http_usage)
                 return key, usage if get_current_keychain_token() == token else None, fetched
+        if live is not None:
+            return key, fetch_antigravity_usage(token, known_email=email, deadline=time.monotonic() + 12), fetched
         return key, fetch_antigravity_usage(token, known_email=email), fetched
 
     updates = {}
@@ -1535,6 +1537,8 @@ def collect_all_accounts_usage(force_refresh=False, low_risk=None):
                 if usage:
                     if usage.get('email') in (None, '', 'Unknown'):
                         usage['email'] = emails[key]
+                    if live is not None:
+                        live[key] = usage
                     updates[key] = (usage, fetched, unsaved_token_hash if key == active_key else None)
                     all_data[key] = preserve_gemini_weekly(usage, all_data[key])
 
@@ -1594,14 +1598,192 @@ def snapshot_active_account(allow_cli=True, max_age_secs=180, http_timeout=1.5):
     except (OSError, RuntimeError, ValueError):
         pass
 
-def print_usage_json(force_refresh=False, query_all=False, active_only=False):
+def task_monitor():
+    # The portable AppleScript bundle has no menu timer and needs no hook dependency.
+    if load_settings().get('auto_resume') is True:
+        import task_resume
+        return task_resume
+    return None
+
+def auto_policy():
+    settings = load_settings()
+    if not IS_MACOS or settings.get('auto_switch') is not True or not settings['auto_refresh']:
+        return None
+    family = settings.get('auto_family', 'gemini')
+    threshold = settings.get('auto_threshold', 5)
+    if family in ('gemini', 'claude') and type(threshold) is int and 1 <= threshold <= 50:
+        return family, threshold
+    return None
+
+def auto_windows(usage, family):
+    """Only use windows from this request, never cache estimates or legacy defaults."""
+    result = []
+    for window in ('5h', 'weekly'):
+        quota = usage.get(f'{family}_{window}')
+        pct = usage_percentage(quota)
+        if pct is None or not 0 <= pct <= 100:
+            continue
+        reset = quota.get('reset_iso')
+        if reset and (_parse_iso_timestamp(reset) or 0) <= time.time():
+            continue
+        if window == '5h' and (_is_weekly_reset_horizon(reset) or family in usage.get('_inferred_5h', ())):
+            continue
+        result.append(pct)
+    return result
+
+def auto_target(live, active, family, threshold):
+    choices = {}
+    for key, usage in live.items():
+        if key == active:
+            continue
+        values = auto_windows(usage, family)
+        if len(values) == 2 and min(values) > threshold:
+            choices[key] = (min(values), sum(values))
+    return max(choices, key=choices.get, default=None)
+
+def auto_idle():
+    # Conversation storage has no stable public "running" flag. Check timestamps only.
+    path = get_antigravity_app_path()
+    if not path.endswith('/Antigravity.app') or not _macos_pids_matching([path + '/Contents/MacOS/Antigravity']):
+        return False
+    if _macos_pids_matching(['/Applications/Antigravity IDE.app/Contents/MacOS/']):
+        return False
+    try:
+        directory = os.path.expanduser('~/.gemini/antigravity/conversations')
+        cutoff = time.time() - 120
+        with os.scandir(directory) as files:
+            for item in files:
+                if item.name.endswith(('.db', '.db-wal', '.pb')) and item.stat().st_mtime >= cutoff:
+                    return False
+        return os.stat(directory).st_mtime < cutoff
+    except OSError:
+        return False
+
+def auto_quit(path):
+    # Request a normal quit. Never escalate to signals for an unattended switch.
+    script = """ObjC.import('AppKit');
+    var apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.google.antigravity');
+    var accepted = Number(apps.count) === 1 && apps.objectAtIndex(0).terminate;
+    String(accepted) === 'true' || Number(accepted) === 1;"""
+    code, result, _ = run_cmd(['/usr/bin/osascript', '-l', 'JavaScript', '-e', script])
+    if code or result != 'true':
+        return False
+    return _wait_for_exit(lambda: _macos_antigravity_running(path), 10)
+
+def auto_check(live, active):
+    policy = auto_policy()
+    if not policy:
+        return '已暂停'
+    family, threshold = policy
+    if not active or active not in load_manifest():
+        return '请先保存当前账号'
+    monitor = task_monitor()
+    task = None
+    if monitor:
+        task, hold = monitor.inspect(active)
+        if hold:
+            return hold
+        if task:
+            family = task['family']
+    running = bool(task and task['phase'] == 'running')
+    values = auto_windows(live.get(active, {}), family)
+    if not values:
+        return '实时额度不可用'
+    if min(values) > threshold:
+        if running:
+            return ('Gemini' if family == 'gemini' else 'Claude/GPT') + ' 任务运行中'
+        if task:
+            return '额度已恢复，请核对原任务'
+        return '监控中' if len(values) == 2 else '仅一项额度可用'
+    state_path = os.path.join(ACCOUNTS_DIR, 'auto_switch_state.json')
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (ValueError, OSError):
+        state = {}
+    now = time.time()
+    if not isinstance(state, dict) or any(type(state.get(k, 0)) not in (float, int)
+                                          for k in ('cooldown', 'retry', 'notice')):
+        state = {}
+    if now < state.get('cooldown', 0) <= now + 600:
+        return '切换冷却中'
+    if not running and not auto_idle():
+        return '等待应用空闲 2 分钟'
+    if task and not find_agy_bin():
+        return '找不到 AGY CLI，暂缓切号'
+    if state.get('family') == family and state.get('threshold') == threshold and state.get('active') == active:
+        if now < state.get('retry', 0) <= now + 300:
+            return '暂无可用账号，稍后重试'
+    else:
+        state = dict(active=active, family=family, threshold=threshold)
+
+    # Refresh alternate accounts only on demand. Reconfirm the active window too.
+    fresh = {}
+    _, current = collect_all_accounts_usage(force_refresh=True, low_risk=False, live=fresh)
+    if current != active or min(auto_windows(fresh.get(active, {}), family), default=101) > threshold:
+        return '等待下次复核'
+    if task:
+        fresh = {k: v for k, v in fresh.items() if monitor.allowed(k)}
+    target = auto_target(fresh, active, family, threshold)
+    if not target:
+        state['retry'] = time.time() + 300
+        if now >= state.get('notice', 0):
+            notify('额度已低，暂无两项额度均充足的备用账号，5 分钟后重试。', sound=False)
+            state['notice'] = now + 1800
+        write_account_json('auto_switch_state.json', state)
+        return '暂无可用账号，稍后重试'
+
+    if running:
+        if auto_policy() == policy and monitor.enabled() and monitor.arm(task):
+            return '等待下一步保存进度'
+        return '等待任务状态更新'
+    context = monitor.checkpoint(task) if task else None
+    if task and not context:
+        return '未找到进度，暂缓切号'
+
+    def still_valid(token, stopped=False):
+        if monitor and (not monitor.enabled() or monitor.inspect(active) != (task, '')):
+            return False
+        if task and (not monitor.allowed(target) or monitor.checkpoint(task) != context):
+            return False
+        if auto_policy() != policy or (not stopped and not auto_idle()) or os.getppid() == 1:
+            return False
+        current_token = get_current_keychain_token()
+        key, _ = find_usage_accounts(load_manifest(), current_token, True)
+        return (key == active and not tokens_same_account(current_token, token, target)
+                and time.time() - now < 90
+                and min(auto_windows(fresh[active], family), default=101) <= threshold
+                and auto_target(fresh, active, family, threshold) == target)
+
+    if auto_policy() != policy or not auto_idle():
+        return '等待下次复核'
+    write_account_json('auto_switch_state.json', {'cooldown': time.time() + 600})
+    if switch_to_account(target, auto_guard=still_valid):
+        if task:
+            key, _ = find_usage_accounts(load_manifest(), get_current_keychain_token(), True)
+            if key == target and monitor.dispatch(task, target, context, find_agy_bin()):
+                return '已自动切换，正在续跑'
+            notify('账号已切换，任务状态变化，未自动提交。', sound=False)
+            return '已自动切换，请核对任务'
+        return '已自动切换'
+    notify('自动切换未完成，已暂停尝试 10 分钟。', sound=False)
+    return '未切换，10 分钟后重试'
+
+
+def print_usage_json(force_refresh=False, query_all=False, active_only=False, auto=False):
+    live = {} if auto else None
+    status = None
     low_risk = load_settings().get('low_risk_mode', True)
     effective_low_risk = False if query_all else (True if active_only else None)
     with redirect_stdout(sys.stderr):
         all_data, active_key = collect_all_accounts_usage(
-            force_refresh=force_refresh,
-            low_risk=effective_low_risk,
+            force_refresh=force_refresh or auto,
+            low_risk=True if auto else effective_low_risk, live=live,
         )
+        if auto:
+            status = auto_check(live, active_key)
+            if status.startswith('已自动切换'):
+                all_data, active_key = collect_all_accounts_usage(force_refresh=True, low_risk=True)
 
     accounts = []
     for key in sorted(all_data, key=lambda key: (key != active_key, key)):
@@ -1627,8 +1809,10 @@ def print_usage_json(force_refresh=False, query_all=False, active_only=False):
                 account[f'{period}_reset_time'] = reset_time if pct is not None and reset_time not in ('', 'N/A') else None
                 account[f'{period}_reset_iso'] = (quota.get('reset_iso') or '') if pct is not None else ''
         accounts.append(account)
-    print(json.dumps({'low_risk_mode': low_risk, 'active_key': active_key, 'accounts': accounts},
-                     ensure_ascii=False, allow_nan=False))
+    payload = {'low_risk_mode': low_risk, 'active_key': active_key, 'accounts': accounts}
+    if auto:
+        payload['auto_status'] = status
+    print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
 
 def open_claude_usage_window(target_key=None, force_refresh=False, open_browser=True):
     """Fetch usage and open the native macOS popup window (or browser fallback)."""
@@ -2340,7 +2524,7 @@ def restart_antigravity():
             except Exception:
                 pass
 
-def switch_to_account(account_key):
+def switch_to_account(account_key, *, auto_guard=None):
     """Switch active Antigravity account in credential store and restart app."""
     os.makedirs(ACCOUNTS_DIR, exist_ok=True)
     lock_file = None
@@ -2369,6 +2553,8 @@ def switch_to_account(account_key):
         with open(token_file, 'r') as f:
             token = f.read().strip()
 
+        if auto_guard and (not token or not auto_guard(token)):
+            return False
         notify(f"正在切换到 {account_key}，请稍候...", sound=False)
         _append_switch_log(f"=== switch_to_account target={account_key} ===")
 
@@ -2386,7 +2572,11 @@ def switch_to_account(account_key):
             if IS_MACOS:
                 macos_launch_args = _capture_antigravity_launch_args(macos_app_path)
                 _append_switch_log(f"captured launch_args={macos_launch_args}")
-                _quit_antigravity_macos(macos_app_path)
+                if auto_guard:
+                    if not auto_guard(token) or not auto_quit(macos_app_path):
+                        return False
+                else:
+                    _quit_antigravity_macos(macos_app_path)
             elif IS_WINDOWS:
                 _quit_antigravity_windows()
 
@@ -2398,6 +2588,10 @@ def switch_to_account(account_key):
                 fresh_token, refreshed = refresh_future.result(timeout=5.0)
             except Exception:
                 fresh_token, refreshed = token, False
+
+        if auto_guard and not auto_guard(token, stopped=True):
+            _launch_antigravity_macos(macos_app_path, launch_args=macos_launch_args)
+            return False
 
         # Sync the outgoing account's latest Keychain token back to its local .token file
         curr_tok = get_current_keychain_token()
@@ -2428,6 +2622,9 @@ def switch_to_account(account_key):
         # Write to OS credential store while Antigravity is fully stopped
         ok, err = set_keychain_token(token)
         if not ok:
+            if auto_guard:
+                _launch_antigravity_macos(macos_app_path, launch_args=macos_launch_args)
+                return False
             _append_switch_log(f"set_keychain_token failed: {err}")
             ui_alert("错误", f"更新系统钥匙串失败：{err}", is_critical=True)
             return False
@@ -2636,6 +2833,7 @@ if __name__ == '__main__':
     parser.add_argument('-u', '--usage', action='store_true', help="Display Antigravity usage in Claude Code CLI style")
     parser.add_argument('--usage-gui', action='store_true', help="Open interactive Claude-style desktop usage dashboard")
     parser.add_argument('--usage-html', action='store_true', help="Generate usage dashboard HTML without opening a browser")
+    parser.add_argument('--auto-check', action='store_true', help="Check enabled automatic switching on menu bar timer")
     parser.add_argument('--usage-json', action='store_true', help="Print saved account quotas as JSON")
     parser.add_argument('--set-low-risk', choices=('on', 'off', 'true', 'false'),
                         help="Set low-risk mode for quota queries")
@@ -2662,7 +2860,7 @@ if __name__ == '__main__':
             settings['auto_refresh'] = args.set_auto_refresh in ('on', 'true')
         save_settings(settings)
     elif args.usage_json:
-        print_usage_json(force_refresh=args.force, query_all=args.all, active_only=args.active_only)
+        print_usage_json(force_refresh=args.force, query_all=args.all, active_only=args.active_only, auto=args.auto_check)
     elif args.get_token:
         curr = get_current_keychain_token()
         if curr:

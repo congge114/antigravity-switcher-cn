@@ -121,6 +121,29 @@ cd antigravity-switcher-cn
 2. 编译并启动原生菜单栏应用 `/Applications/AntigravityMenuBar.app`
 3. 注册命令行快捷指令 `agy-switch`（位于 `/opt/homebrew/bin`、`/usr/local/bin` 或 `~/.local/bin`）
 
+#### 可选功能 · 自动切号与任务续跑
+
+菜单栏的「自动切号」每分钟检查当前账号。5 小时或周剩余额度任一项达到阈值（默认 5%）时，会实时查询备用账号，包括已开启「低风险」的情况。只有两项额度都高于阈值的账号才会入选。切号需要重启 Antigravity，可能中断未保存的工作。
+
+「自动续跑」需要 macOS、系统 Python 3.9 或更高版本、支持 [Hooks](https://antigravity.google/docs/hooks/) 的 Antigravity App 和支持流式输入的 [AGY CLI](https://antigravity.google/docs/cli/headless/)。仅在所有已保存账号均属于你且允许共享任务上下文时运行以下命令。
+
+```bash
+/usr/bin/python3 setup_resume.py --enable-for-saved-accounts
+```
+
+- 脚本开启自动刷新、自动切号与续跑，并在 `~/.gemini/config/hooks.json` 中添加独立配置组。保留仓库路径，移动仓库或改变共享账号范围后需重新运行。重新打开菜单栏弹窗同步设置。
+- 检测到单个桌面任务时优先跟随任务模型组。额度不足且有可用账号时，尝试在下一次模型调用前保存进度。用户取消、等待确认、后台任务尚未结束或多个任务并行时不会自动重放。
+- 切号后在原工作目录调用 AGY CLI。有匹配的本地 CLI 会话时按 ID 继续，否则用用户要求、可见回复和工具进度建立新会话。结果在菜单栏「续跑结果」中查看。原桌面窗口不会同步显示 CLI 的执行过程。
+- 新账号会收到任务上下文。检查点和最近一次结果保存在 `~/.gemini/accounts/task_resume/`。请避免跨账号处理受限内容。长命令无法保证无缝恢复，涉及外部操作时应核对执行结果。
+- 可在菜单栏暂停续跑，或运行 `/usr/bin/python3 setup_resume.py --disable` 关闭自动切号和续跑并移除本工具的 Hooks。已提交的任务不会被终止。
+
+离线验证使用临时账号与模拟进程，不执行真实切号。
+
+```bash
+/usr/bin/python3 -B tests/test_auto_switch.py
+/usr/bin/python3 -B tests/test_task_resume.py
+```
+
 ### 🐧 其他平台（Linux）
 Linux 用户可直接使用 `master` 分支中的 `./install.sh` 与 `AntigravitySwitcher.sh`。
 
@@ -168,7 +191,7 @@ agy-switch --about                 # 查看关于信息与原作者仓库
 
 ## 🔒 隐私与数据安全
 
-- **100% 本地运行，无任何第三方服务器与遥测**。
+- 切换器在本机运行。开启任务续跑后，AGY CLI 会将续跑上下文提交给所选模型服务。
 - 所有账号凭据、缓存与设置均仅保存在你的本机 `~/.gemini/accounts/` 目录及系统钥匙串 / Windows 凭据管理器中（`.gitignore` 已忽略 `*.token`、`manifest.json`、`usage_cache.json` 等敏感文件，**请勿手动提交个人凭据**）。
 - 请求仅发往 Google 官方认证/额度接口或本机 `agy` CLI。
 

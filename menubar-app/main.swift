@@ -126,10 +126,12 @@ private struct QuotaAccount: Decodable, Equatable {
 private struct UsageSnapshot: Decodable {
     let activeKey: String?
     let accounts: [QuotaAccount]
+    var autoStatus: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case activeKey = "active_key"
         case accounts
+        case autoStatus = "auto_status"
     }
 }
 
@@ -453,6 +455,16 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private var refreshButton: NSButton!
     private var lowRiskButton: NSButton!
     private var autoRefreshButton: NSButton!
+    private var autoSwitchButton: NSButton!
+    private var resumeButton: NSButton!
+    private let resumeInfo = NSTextField(labelWithString: "")
+    private let resultButton = NSButton(title: "续跑结果", target: nil, action: nil)
+    private var resumeDirectory: URL { accountsDirectory.appendingPathComponent("task_resume") }
+
+    private let familyMenu = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let thresholdMenu = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let autoStatus = NSTextField(labelWithString: "")
+    private var checkingSwitch = false
     private var lowRiskMode = true
     private var autoRefreshEnabled = true
     private var autoRefreshTimer: Timer?
@@ -614,7 +626,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         updateAutoRefreshSetting()
 
         lowRiskButton = NSButton(checkboxWithTitle: "低风险", target: self, action: #selector(onLowRiskChanged))
-        lowRiskButton.toolTip = "低风险模式：仅查询当前登录账号，其他账号保留退出时额度并本地自动推算重置倒计时，避免多号轮询风控"
+        lowRiskButton.toolTip = "低风险模式：常规刷新仅查询当前账号。手动全量刷新和自动切号触发时会查询备用账号"
         lowRiskButton.frame = NSRect(x: width - 182, y: 0, width: 76, height: 26)
         lowRiskButton.autoresizingMask = [.minYMargin]
         content.view.addSubview(lowRiskButton)
@@ -651,11 +663,12 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         separator.boxType = .separator
         content.view.addSubview(separator)
 
-        content.view.frame.size = NSSize(width: width, height: 128)
-        title.frame.origin.y = 95
-        autoRefreshButton.frame.origin.y = 93
-        lowRiskButton.frame.origin.y = 93
-        refreshButton.frame.origin.y = 93
+        setupAutoSwitch()
+        content.view.frame.size = NSSize(width: width, height: 193)
+        title.frame.origin.y = 160
+        autoRefreshButton.frame.origin.y = 158
+        lowRiskButton.frame.origin.y = 158
+        refreshButton.frame.origin.y = 158
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -715,7 +728,8 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
 
     private func onAutoRefreshTick() {
         guard autoRefreshEnabled, !isSwitching, !refreshing else { return }
-        refreshQuotas(force: true, queryAll: false, activeOnly: true)
+        let check = autoSwitchButton.state == .on
+        refreshQuotas(force: true, queryAll: false, activeOnly: true, checkSwitch: check)
     }
 
     @objc private func onSystemWillSleep() {
@@ -793,6 +807,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
             closePopover()
         } else {
             updateAutoRefreshSetting()
+            syncAutoSwitch()
             updateLowRiskSetting()
             let (snapshot, needsRefresh) = loadLocalUsage()
             render(snapshot)
@@ -811,6 +826,115 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private func readSettings() -> [String: Any] {
         (try? Data(contentsOf: settingsURL))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    private func setupAutoSwitch() {
+        autoSwitchButton = NSButton(checkboxWithTitle: "自动切号", target: self, action: #selector(changeAutoSwitch))
+        autoSwitchButton.frame = NSRect(x: 20, y: 50, width: 86, height: 26)
+        autoSwitchButton.toolTip = "每分钟检查所选模型组。5 小时或周额度达到阈值时，检查备用账号并在空闲时重启 Antigravity。"
+        content.view.addSubview(autoSwitchButton)
+        familyMenu.addItems(withTitles: ["Gemini", "Claude / GPT"])
+        familyMenu.frame = NSRect(x: 109, y: 49, width: 126, height: 28)
+        familyMenu.toolTip = "未检测到任务时监控此模型组。开启续跑后优先跟随任务使用的模型。"
+        for value in 1...50 { thresholdMenu.addItem(withTitle: "≤ \(value)%") }
+        thresholdMenu.frame = NSRect(x: 239, y: 49, width: 86, height: 28)
+        thresholdMenu.toolTip = "5 小时或每周剩余额度触发值"
+        for menu in [familyMenu, thresholdMenu] {
+            menu.target = self
+            menu.action = #selector(changeAutoSwitch)
+            menu.font = .systemFont(ofSize: 12)
+            content.view.addSubview(menu)
+        }
+        autoStatus.frame = NSRect(x: 330, y: 54, width: 188, height: 18)
+        autoStatus.alignment = .right
+        autoStatus.font = .systemFont(ofSize: 11.5)
+        autoStatus.textColor = .secondaryLabelColor
+        autoStatus.lineBreakMode = .byTruncatingTail
+        content.view.addSubview(autoStatus)
+        resumeButton = NSButton(checkboxWithTitle: "自动续跑", target: self, action: #selector(changeAutoSwitch))
+        resumeButton.frame = NSRect(x: 20, y: 82, width: 86, height: 26)
+        resumeButton.toolTip = "自动切号开启时，跟随桌面任务模型。切号后在原工作目录通过 AGY CLI 继续。关闭不会中断已提交的任务。"
+        content.view.addSubview(resumeButton)
+        resumeInfo.frame = NSRect(x: 114, y: 86, width: 296, height: 18)
+        resumeInfo.font = .systemFont(ofSize: 12)
+        resumeInfo.textColor = .secondaryLabelColor
+        resumeInfo.lineBreakMode = .byTruncatingTail
+        content.view.addSubview(resumeInfo)
+        resultButton.bezelStyle = .rounded
+        resultButton.frame = NSRect(x: 414, y: 81, width: 110, height: 28)
+        resultButton.target = self
+        resultButton.action = #selector(openResumeResult)
+        content.view.addSubview(resultButton)
+        syncAutoSwitch()
+    }
+
+    @objc private func openResumeResult() {
+        let url = resumeDirectory.appendingPathComponent("latest.txt")
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func updateResumeInfo() {
+        let stateURL = resumeDirectory.appendingPathComponent("state.json")
+        let state = (try? Data(contentsOf: stateURL))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        resultButton.isEnabled = FileManager.default.fileExists(atPath: resumeDirectory.appendingPathComponent("latest.txt").path)
+        if state["worker"] != nil {
+            resumeInfo.stringValue = "AGY CLI 正在后台续跑"
+        } else if resumeButton.state != .on || !resumeButton.isEnabled {
+            resumeInfo.stringValue = "已暂停"
+        } else if let tasks = state["tasks"] as? [String: Any], !tasks.isEmpty {
+            resumeInfo.stringValue = "已检测到 \(tasks.count) 个桌面或待续任务"
+        } else {
+            resumeInfo.stringValue = state["last"] as? String ?? "等待桌面任务 · 自动跟随模型组"
+        }
+    }
+
+    private func syncAutoSwitch() {
+        let settings = readSettings()
+        let enabled = settings["auto_switch"] as? Bool ?? false
+        let family = settings["auto_family"] as? String == "claude" ? 1 : 0
+        let threshold = settings["auto_threshold"] as? Int ?? 5
+        autoSwitchButton.state = enabled ? .on : .off
+        resumeButton.state = settings["auto_resume"] as? Bool == true ? .on : .off
+        resumeButton.isEnabled = enabled && autoRefreshEnabled
+        updateResumeInfo()
+        familyMenu.selectItem(at: family)
+        thresholdMenu.selectItem(at: (1...50).contains(threshold) ? threshold - 1 : 4)
+        if !enabled { autoStatus.stringValue = "已关闭" }
+        else if !autoRefreshEnabled { autoStatus.stringValue = "自动刷新已暂停" }
+        else if autoStatus.stringValue.isEmpty { autoStatus.stringValue = "等待首次检查" }
+    }
+
+    @objc private func changeAutoSwitch() {
+        var settings = readSettings()
+        let enabled = autoSwitchButton.state == .on
+        if enabled && (settings["auto_switch"] as? Bool) != true {
+            let alert = NSAlert()
+            alert.messageText = "开启自动切号？"
+            alert.informativeText = "平时每分钟只检查当前账号。额度过低时，即使在低风险模式下也会查询备用账号。会话文件 2 分钟无写入后会尝试重启 Antigravity，仍可能中断长任务。第三方使用登录凭证可能导致 Antigravity 访问受限。"
+            alert.addButton(withTitle: "开启")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                syncAutoSwitch()
+                return
+            }
+            settings["auto_refresh"] = true
+        }
+        settings["auto_switch"] = enabled
+        settings["auto_resume"] = resumeButton.state == .on
+        settings["auto_family"] = familyMenu.indexOfSelectedItem == 1 ? "claude" : "gemini"
+        settings["auto_threshold"] = thresholdMenu.indexOfSelectedItem + 1
+        do {
+            try FileManager.default.createDirectory(at: accountsDirectory, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: settings).write(to: settingsURL, options: .atomic)
+        } catch {
+            NSSound.beep()
+        }
+        autoStatus.stringValue = ""
+        updateAutoRefreshSetting()
+        syncAutoSwitch()
     }
 
     private func updateLowRiskSetting() {
@@ -846,6 +970,8 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         }
 
         autoRefreshEnabled = enabled
+        autoStatus.stringValue = ""
+        syncAutoSwitch()
         if enabled {
             scheduleAutoRefreshTimer()
             if !isSwitching && !refreshing {
@@ -932,13 +1058,13 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
 
         let listHeight = CGFloat(max(1, snapshot.accounts.count)) * rowHeight
         let screenHeight = statusItem.button?.window?.screen?.visibleFrame.height ?? 600
-        let availableRows = max(1, floor((screenHeight - 128) / rowHeight))
+        let availableRows = max(1, floor((screenHeight - 193) / rowHeight))
         let height = min(listHeight, availableRows * rowHeight)
         if visibleAccounts == snapshot.accounts, rowsView?.frame.height == height { return }
         visibleAccounts = snapshot.accounts
 
         let list = QuotaListView(frame: NSRect(x: 0, y: 0, width: width - 32, height: listHeight))
-        let scrollView = NSScrollView(frame: NSRect(x: 16, y: 51, width: list.bounds.width, height: height))
+        let scrollView = NSScrollView(frame: NSRect(x: 16, y: 116, width: list.bounds.width, height: height))
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = listHeight > height
         scrollView.scrollerStyle = .overlay
@@ -965,7 +1091,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         rowsView?.removeFromSuperview()
         rowsView = scrollView
         content.view.addSubview(scrollView)
-        let size = NSSize(width: width, height: height + 94)
+        let size = NSSize(width: width, height: height + 159)
         content.view.setFrameSize(size)
         popover.contentSize = size
         if popover.isShown && !hadRows {
@@ -1001,7 +1127,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         return task.terminationStatus == 0 ? data : nil
     }
 
-    private func refreshQuotas(force: Bool, queryAll: Bool = false, activeOnly: Bool = false) {
+    private func refreshQuotas(force: Bool, queryAll: Bool = false, activeOnly: Bool = false, checkSwitch: Bool = false) {
         guard !refreshing else {
             let prev = pendingRefresh
             let nextForce = force || (prev?.force ?? false)
@@ -1011,12 +1137,15 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
             return
         }
         refreshing = true
+        checkingSwitch = checkSwitch
+        if checkSwitch { autoStatus.stringValue = "正在检查…" }
         refreshButton.title = "刷新中..."
         refreshButton.isEnabled = false
 
         let qos: DispatchQoS.QoSClass = (activeOnly && !popover.isShown) ? .utility : .userInitiated
         DispatchQueue.global(qos: qos).async {
             var args = ["--usage-json"]
+            if checkSwitch { args.append("--auto-check") }
             if force { args.append("--force") }
             if queryAll {
                 args.append("--all")
@@ -1028,6 +1157,11 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
             }
             DispatchQueue.main.async {
                 self.refreshing = false
+                self.checkingSwitch = false
+                self.updateResumeInfo()
+                if checkSwitch && self.autoSwitchButton.state == .on && self.autoRefreshEnabled {
+                    self.autoStatus.stringValue = result?.autoStatus ?? "检查失败，下次重试"
+                }
                 if let pending = self.pendingRefresh {
                     self.pendingRefresh = nil
                     self.refreshQuotas(force: pending.force, queryAll: pending.queryAll, activeOnly: pending.activeOnly)
@@ -1043,10 +1177,13 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     }
 
     private func runAccountAction(_ args: [String]) {
+        guard !checkingSwitch, !isSwitching else { NSSound.beep(); return }
+        isSwitching = true
         DispatchQueue.global(qos: .userInitiated).async {
-            guard self.runProcess(args) != nil else { return }
+            let ok = self.runProcess(args) != nil
             DispatchQueue.main.async {
-                self.refreshQuotas(force: false)
+                self.isSwitching = false
+                if ok { self.refreshQuotas(force: false) }
             }
         }
     }
@@ -1081,7 +1218,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     }
 
     @objc private func onSwitchAccount(_ sender: QuotaAccountRow) {
-        guard !isSwitching else { return }
+        guard !isSwitching, !checkingSwitch else { NSSound.beep(); return }
         isSwitching = true
         popover.performClose(nil)
         statusItem.button?.toolTip = "Antigravity 账号切换器 [正在切换到 \(sender.account.key)...]"

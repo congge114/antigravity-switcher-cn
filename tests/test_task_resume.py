@@ -136,6 +136,15 @@ r.run_cli(job)
 args,req=json.loads(log.read_text().splitlines()[-1])
 check(args[args.index('--conversation')+1]==cid and 'mock request' not in req['message']['content'],'exact resume')
 check(s.set_keychain_token.call_count==1,'one switch')
+# The target may turn out to be depleted once its full live quota is available.
+(r.ACCOUNTS/'auto_switch_state.json').unlink()
+event(pre)
+stop('ERROR',error='quota exhausted')
+data.update(A=q(91),B=q(5),C=q(0),D=q(15))
+s.fetch_active_usage_via_cli=lambda known_email:q(0) if known_email=='A' else None
+with patch.object(r,'dispatch') as dispatch:
+ check('复核未通过' in tick() and current[0]=='A','low live balance after switch')
+ check(not dispatch.called and not (r.ROOT/'pending.json').exists(),'no resubmission after failed check')
 subprocess.run(['/usr/bin/python3','-B',str(root/'setup_resume.py'),'--disable'],check=True)
 check(not r.enabled() and list(r.read(r.BASE/'config/hooks.json'))==['existing'],'disable preserves unrelated hooks')
 print(n,'resume checks passed')

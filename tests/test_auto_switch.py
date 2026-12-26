@@ -91,4 +91,57 @@ with tempfile.TemporaryDirectory() as tmp:
     s.auto_quit.side_effect=lambda path:s.save_settings(dict(settings,auto_switch=False)) or True
     check(tick()['active_key']=='D' and s.auto_quit.call_count==4,'disable during quit')
     check(s.set_keychain_token.call_count==2 and s._quit_antigravity_macos.call_count==0,'no unsafe writes')
+    # Reproduce the partial HTTP response from a non-active account. Only the
+    # pool reset and the previous weekly observation are available here.
+    def sample(email, h, w, short_secs=12000, week_secs=200000, inferred=False, family='gemini'):
+        row = quota(h, w, family)
+        row['email'] = email
+        for suffix, seconds in [('5h', short_secs), ('weekly', week_secs)]:
+            name = family + '_' + suffix
+            if name in row:
+                row[name]['reset_iso'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time()+seconds))
+        if inferred:
+            row['_inferred_5h'] = [family]
+        return row
+
+    prior = {'B':sample('B', 40, 55), 'C':sample('C', 40, 90)}
+    pools = {k:sample(k, 100, None, inferred=True) for k in prior}
+    def choose(row, cached=prior['B'], family='gemini'):
+        return s.auto_target({'B':row}, 'A', family, 2, {'B':cached})
+    check(s.auto_target(pools, 'A', 'gemini', 2, prior)=='C', 'pool plus valid weekly')
+    check(s.auto_target(dict(pools,D=quota(42,40)), 'A','gemini',2,prior)=='D','prefer direct')
+    check(choose(sample('B',0,None,inferred=True)) is None, 'never mask exhausted pool')
+    check(choose(sample('B',100,1)) is None,'never mask low live weekly')
+    check(choose(pools['B'],sample('B',90,2)) is None,'weekly threshold inclusive')
+    check(choose(pools['B'],sample('B',90,99,week_secs=-1)) is None,'expired weekly')
+    check(choose(pools['B'],dict(quota(90,99),email='B')) is None,'no reset proof')
+    check(choose(pools['B'],prior['C']) is None,'account mismatch')
+    check(choose({'email':'B'}) is None,'no cache-only target')
+    check(choose(sample('B',None,55))=='B','fresh weekly with valid short cache')
+    check(choose(sample('B',90,None,short_secs=-10,inferred=True)) is None,'expired live pool')
+    check(choose(sample('B',90,None,short_secs=40000,inferred=True)) is None,'long horizon')
+    check(choose(pools['B'],sample('B',70,22,week_secs=12000)) is None,'ambiguous reset')
+    check(choose(pools['B'],sample('B',1,80,short_secs=3000,week_secs=12000)) is None,
+          'weekly pool cannot hide low short balance')
+    check(choose(sample('B',80,None,inferred=True,family='claude'),prior['B'],'claude') is None,
+          'family mismatch')
+    check(choose(sample('B',80,None,inferred=True,family='claude'),
+                 sample('B',30,70,family='claude'),'claude')=='B','claude fallback')
+
+    s.save_settings(dict(settings,auto_threshold=2))
+    state.unlink(missing_ok=True)
+    current[0]='A'
+    s.auto_quit.side_effect=None
+    s.auto_quit.return_value=True
+    s.write_account_json('usage_cache.json',dict(accounts=prior,active_key='A'))
+    data=dict(pools,A=quota(0,75),D={})
+    s.fetch_active_usage_via_cli=lambda known_email: sample('C',98,89) if known_email=='C' else None
+    result=tick()
+    check(result['active_key']=='C' and result['auto_status']=='已自动切换','partial response full flow')
+    check(result['accounts'][0]['gemini_5h_pct']==98,'post-switch live result')
+    state.unlink()
+    current[0]='A'
+    s.fetch_active_usage_via_cli=lambda known_email: None
+    result=tick()
+    check(result['active_key']=='C' and '复核未通过' in result['auto_status'],'cache cannot verify')
     print(counter,'offline checks passed')

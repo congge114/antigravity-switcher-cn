@@ -1631,14 +1631,67 @@ def auto_windows(usage, family):
         result.append(pct)
     return result
 
-def auto_target(live, active, family, threshold):
+def auto_candidate(usage, cached, family):
+    """Rank explicit live quotas first. Never select an account on cached data alone."""
+    direct = auto_windows(usage, family)
+    if len(direct) == 2:
+        return (2, min(direct), sum(direct))
+
+    now = time.time()
+    short, week = family + '_5h', family + '_weekly'
+    inferred = family in usage.get('_inferred_5h', ())
+    if not direct and not (inferred and usage.get(short)):
+        return None
+
+    # Use the pre-fetch cache. The display cache may have already rolled a window
+    # over to 100% or updated its account-level timestamp on a partial response.
+    prior = {}
+    if usage.get('email') and usage['email'] == cached.get('email'):
+        for name, limit in ((short, FIVE_HOUR_WINDOW_MAX_SECS), (week, 7 * 86400 + 1800)):
+            row = cached.get(name)
+            if not isinstance(row, dict):
+                continue
+            reset = _parse_iso_timestamp(row.get('reset_iso'))
+            pct = usage_percentage(row)
+            if reset and 0 < reset - now <= limit and pct is not None and 0 <= pct <= 100:
+                prior[name] = row
+
+    # A pool's reset can belong to the weekly limit during its final five hours.
+    # Retain the existing window disambiguation, but reject invalid live buckets
+    # instead of silently substituting older data.
+    for name in (short, week):
+        if name not in usage:
+            continue
+        row = usage[name]
+        pct = usage_percentage(row)
+        if pct is None or not 0 <= pct <= 100:
+            return None
+        reset = row.get('reset_iso')
+        if reset and (_parse_iso_timestamp(reset) or 0) <= now:
+            return None
+        if name == short and (_is_weekly_reset_horizon(reset) or (inferred and not reset)):
+            return None
+    if inferred and short in usage:
+        reset = usage[short].get('reset_iso')
+        weekly_reset = (usage.get(week) or prior.get(week) or {}).get('reset_iso')
+        if _same_reset_time(reset, weekly_reset):
+            # A single observation cannot confirm two windows.
+            if week in usage or _same_reset_time(reset, prior.get(short, {}).get('reset_iso')):
+                return None
+    combined = preserve_gemini_weekly(usage, prior)
+    values = auto_windows(combined, family)
+    if len(values) == 2:
+        return (len(direct), min(values), sum(values))
+    return None
+
+def auto_target(live, active, family, threshold, cached=None):
     choices = {}
     for key, usage in live.items():
         if key == active:
             continue
-        values = auto_windows(usage, family)
-        if len(values) == 2 and min(values) > threshold:
-            choices[key] = (min(values), sum(values))
+        score = auto_candidate(usage, (cached or {}).get(key, {}), family)
+        if score and score[1] > threshold:
+            choices[key] = score
     return max(choices, key=choices.get, default=None)
 
 def auto_idle():
@@ -1670,7 +1723,7 @@ def auto_quit(path):
         return False
     return _wait_for_exit(lambda: _macos_antigravity_running(path), 10)
 
-def auto_check(live, active):
+def auto_check(live, active, refreshed=None):
     policy = auto_policy()
     if not policy:
         return '已暂停'
@@ -1718,13 +1771,14 @@ def auto_check(live, active):
         state = dict(active=active, family=family, threshold=threshold)
 
     # Refresh alternate accounts only on demand. Reconfirm the active window too.
+    cached = read_usage_cache().get('accounts', {})
     fresh = {}
     _, current = collect_all_accounts_usage(force_refresh=True, low_risk=False, live=fresh)
     if current != active or min(auto_windows(fresh.get(active, {}), family), default=101) > threshold:
         return '等待下次复核'
     if task:
         fresh = {k: v for k, v in fresh.items() if monitor.allowed(k)}
-    target = auto_target(fresh, active, family, threshold)
+    target = auto_target(fresh, active, family, threshold, cached)
     if not target:
         state['retry'] = time.time() + 300
         if now >= state.get('notice', 0):
@@ -1753,15 +1807,24 @@ def auto_check(live, active):
         return (key == active and not tokens_same_account(current_token, token, target)
                 and time.time() - now < 90
                 and min(auto_windows(fresh[active], family), default=101) <= threshold
-                and auto_target(fresh, active, family, threshold) == target)
+                and auto_target(fresh, active, family, threshold, cached) == target)
 
     if auto_policy() != policy or not auto_idle():
         return '等待下次复核'
     write_account_json('auto_switch_state.json', {'cooldown': time.time() + 600})
     if switch_to_account(target, auto_guard=still_valid):
+        # Recheck both windows as the active account before submitting any work.
+        confirmed = {}
+        data, current = collect_all_accounts_usage(force_refresh=True, low_risk=True, live=confirmed)
+        if refreshed is not None:
+            refreshed.update(data=data, active=current)
+        key, _ = find_usage_accounts(load_manifest(), get_current_keychain_token(), True)
+        values = auto_windows(confirmed.get(target, {}), family)
+        if current != target or key != target or len(values) != 2 or min(values) <= threshold:
+            notify('切号后未能确认新账号的两项实时额度，请核对账号和任务。', sound=False)
+            return '已自动切换，额度复核未通过'
         if task:
-            key, _ = find_usage_accounts(load_manifest(), get_current_keychain_token(), True)
-            if key == target and monitor.dispatch(task, target, context, find_agy_bin()):
+            if auto_policy() == policy and monitor.dispatch(task, target, context, find_agy_bin()):
                 return '已自动切换，正在续跑'
             notify('账号已切换，任务状态变化，未自动提交。', sound=False)
             return '已自动切换，请核对任务'
@@ -1781,9 +1844,10 @@ def print_usage_json(force_refresh=False, query_all=False, active_only=False, au
             low_risk=True if auto else effective_low_risk, live=live,
         )
         if auto:
-            status = auto_check(live, active_key)
-            if status.startswith('已自动切换'):
-                all_data, active_key = collect_all_accounts_usage(force_refresh=True, low_risk=True)
+            refreshed = {}
+            status = auto_check(live, active_key, refreshed)
+            if refreshed:
+                all_data, active_key = refreshed['data'], refreshed['active']
 
     accounts = []
     for key in sorted(all_data, key=lambda key: (key != active_key, key)):

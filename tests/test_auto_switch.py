@@ -144,4 +144,29 @@ with tempfile.TemporaryDirectory() as tmp:
     s.fetch_active_usage_via_cli=lambda known_email: None
     result=tick()
     check(result['active_key']=='C' and '复核未通过' in result['auto_status'],'cache cannot verify')
+    # An exhausted active pool is useful as a trigger, never as verification.
+    pool = sample('A',0,77,inferred=True)
+    check(s.active_windows(pool,'gemini') == [77,0], 'active inferred low signal')
+    check(s.auto_windows(pool,'gemini') == [77], 'destination remains strict')
+    check(s.active_windows(sample('A',0,None,short_secs=-2,inferred=True),'gemini')==[],
+          'expired pool cannot trigger')
+    check(s.active_windows(sample('A',0,None,short_secs=30000,inferred=True),'gemini')==[],
+          'long reset cannot trigger')
+    state.unlink(missing_ok=True)
+    current[0]='A'
+    data=dict(A=pool,B=quota(91,90),C={},D={})
+    result=tick()
+    check(result['active_key']=='B' and result['auto_status']=='已自动切换','pool trigger and recheck')
+    trace=json.loads(Path(tmp,'auto_decisions.jsonl').read_text().splitlines()[-1])
+    check(trace['verified']==[91,90] and trace['identity_ok'] and trace['target']==2,'trace')
+    check(tmp not in str(trace) and 'email' not in str(trace),'anonymous trace')
+    for path in (f,d):os.utime(path,(time.time()-20,)*2)
+    check(not s.auto_idle() and s.auto_idle(12),'grace period on confirmed stop only')
+    f.touch()
+    check(not s.auto_idle(12),'recent write still blocks')
+    state.unlink(missing_ok=True)
+    current[0]='A'
+    for path in (f,d):os.utime(path,(time.time()-180,)*2)
+    s.fetch_active_usage_via_cli=Mock(side_effect=[pool,quota(61,77)])
+    check(tick()['auto_status']=='等待下次复核' and current[0]=='A','quota recovered before switch')
     print(counter,'offline checks passed')

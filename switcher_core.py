@@ -1631,6 +1631,23 @@ def auto_windows(usage, family):
         result.append(pct)
     return result
 
+def active_windows(usage, family):
+    """A current pool can warn of exhaustion even if its exact window is unclear.
+
+    This signal is only used to trigger a second live check. It can never certify
+    a destination account or authorize dispatch of a task on its own.
+    """
+    values = auto_windows(usage, family)
+    if family in usage.get('_inferred_5h', ()):
+        pool = usage.get(family + '_5h')
+        pct = usage_percentage(pool)
+        reset = _parse_iso_timestamp(pool.get('reset_iso')) if isinstance(pool, dict) else None
+        if (pct is not None and 0 <= pct <= 100 and reset
+                and 0 < reset - time.time() <= FIVE_HOUR_WINDOW_MAX_SECS):
+            values.append(pct)
+    return values
+
+
 def auto_candidate(usage, cached, family):
     """Rank explicit live quotas first. Never select an account on cached data alone."""
     direct = auto_windows(usage, family)
@@ -1694,7 +1711,7 @@ def auto_target(live, active, family, threshold, cached=None):
             choices[key] = score
     return max(choices, key=choices.get, default=None)
 
-def auto_idle():
+def auto_idle(quiet_seconds=120):
     # Conversation storage has no stable public "running" flag. Check timestamps only.
     path = get_antigravity_app_path()
     if not path.endswith('/Antigravity.app') or not _macos_pids_matching([path + '/Contents/MacOS/Antigravity']):
@@ -1703,7 +1720,7 @@ def auto_idle():
         return False
     try:
         directory = os.path.expanduser('~/.gemini/antigravity/conversations')
-        cutoff = time.time() - 120
+        cutoff = time.time() - quiet_seconds
         with os.scandir(directory) as files:
             for item in files:
                 if item.name.endswith(('.db', '.db-wal', '.pb')) and item.stat().st_mtime >= cutoff:
@@ -1724,22 +1741,74 @@ def auto_quit(path):
     return _wait_for_exit(lambda: _macos_antigravity_running(path), 10)
 
 def auto_check(live, active, refreshed=None):
+    trace = {}
+    try:
+        status = _auto_decision(live, active, refreshed, trace)
+    except Exception as error:
+        trace['status'] = '检查出错'
+        trace['error'] = type(error).__name__
+        raise
+    else:
+        trace['status'] = status
+        return status
+    finally:
+        # Deliberately exclude account keys, tokens, paths and transcript text.
+        try:
+            path = os.path.join(ACCOUNTS_DIR, 'auto_decisions.jsonl')
+            if os.path.exists(path) and os.path.getsize(path) > 512 * 1024:
+                os.replace(path, path + '.1')
+            with open(path, 'a', encoding='utf-8') as log:
+                log.write(json.dumps(dict(at=time.strftime('%Y-%m-%d %H:%M:%S'), **trace),
+                                     ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+
+
+def _auto_decision(live, active, refreshed, trace):
     policy = auto_policy()
     if not policy:
         return '已暂停'
     family, threshold = policy
-    if not active or active not in load_manifest():
+    keys = list(load_manifest())
+    if not active or active not in keys:
         return '请先保存当前账号'
+    trace.update(account=keys.index(active)+1, threshold=threshold,
+                 live={f:active_windows(live.get(active, {}), f) for f in ('gemini','claude')})
     monitor = task_monitor()
     task = None
     if monitor:
         task, hold = monitor.inspect(active)
         if hold:
+            if (hold != '正在续跑' and
+                    any(v <= threshold for v in trace['live'][family])):
+                alert_path = os.path.join(ACCOUNTS_DIR, 'auto_hold_notice.json')
+                try:
+                    with open(alert_path) as f:
+                        last = json.load(f)
+                except (OSError, ValueError):
+                    last = {}
+                if (not isinstance(last, dict) or last.get('reason') != hold or
+                        last.get('account') != trace['account'] or
+                        not isinstance(last.get('until'), (int, float)) or
+                        time.time() >= last['until']):
+                    notify('额度已低，暂缓自动切号。' + hold, sound=False)
+                    try:
+                        write_account_json('auto_hold_notice.json', dict(
+                            account=trace['account'], reason=hold, until=time.time()+600))
+                    except OSError:
+                        pass
             return hold
         if task:
             family = task['family']
     running = bool(task and task['phase'] == 'running')
-    values = auto_windows(live.get(active, {}), family)
+    values = active_windows(live.get(active, {}), family)
+    trace.update(family=family, task=task['phase'] if task else None)
+    # Only a single desktop task whose Stop hook explicitly confirmed fullyIdle
+    # can shorten the grace period. Unknown sessions retain the original guard.
+    fast = bool(task and task['phase'] == 'ready' and task.get('kind') == 'app')
+    def idle():
+        return auto_idle(12) if fast else auto_idle()
+
     if not values:
         return '实时额度不可用'
     if min(values) > threshold:
@@ -1760,8 +1829,8 @@ def auto_check(live, active, refreshed=None):
         state = {}
     if now < state.get('cooldown', 0) <= now + 600:
         return '切换冷却中'
-    if not running and not auto_idle():
-        return '等待应用空闲 2 分钟'
+    if not running and not idle():
+        return '等待任务停止写入' if fast else '等待应用空闲 2 分钟'
     if task and not find_agy_bin():
         return '找不到 AGY CLI，暂缓切号'
     if state.get('family') == family and state.get('threshold') == threshold and state.get('active') == active:
@@ -1774,11 +1843,15 @@ def auto_check(live, active, refreshed=None):
     cached = read_usage_cache().get('accounts', {})
     fresh = {}
     _, current = collect_all_accounts_usage(force_refresh=True, low_risk=False, live=fresh)
-    if current != active or min(auto_windows(fresh.get(active, {}), family), default=101) > threshold:
+    trace['recheck'] = active_windows(fresh.get(active, {}), family)
+    if current != active or min(trace['recheck'], default=101) > threshold:
         return '等待下次复核'
     if task:
         fresh = {k: v for k, v in fresh.items() if monitor.allowed(k)}
     target = auto_target(fresh, active, family, threshold, cached)
+    trace['candidates'] = {i:auto_candidate(fresh.get(k, {}), cached.get(k, {}), family)
+                           for i,k in enumerate(keys, 1) if k != active}
+    trace['target'] = keys.index(target)+1 if target in keys else None
     if not target:
         state['retry'] = time.time() + 300
         if now >= state.get('notice', 0):
@@ -1800,16 +1873,16 @@ def auto_check(live, active, refreshed=None):
             return False
         if task and (not monitor.allowed(target) or monitor.checkpoint(task) != context):
             return False
-        if auto_policy() != policy or (not stopped and not auto_idle()) or os.getppid() == 1:
+        if auto_policy() != policy or (not stopped and not idle()) or os.getppid() == 1:
             return False
         current_token = get_current_keychain_token()
         key, _ = find_usage_accounts(load_manifest(), current_token, True)
         return (key == active and not tokens_same_account(current_token, token, target)
                 and time.time() - now < 90
-                and min(auto_windows(fresh[active], family), default=101) <= threshold
+                and min(active_windows(fresh.get(active, {}), family), default=101) <= threshold
                 and auto_target(fresh, active, family, threshold, cached) == target)
 
-    if auto_policy() != policy or not auto_idle():
+    if auto_policy() != policy or not idle():
         return '等待下次复核'
     write_account_json('auto_switch_state.json', {'cooldown': time.time() + 600})
     if switch_to_account(target, auto_guard=still_valid):
@@ -1820,6 +1893,7 @@ def auto_check(live, active, refreshed=None):
             refreshed.update(data=data, active=current)
         key, _ = find_usage_accounts(load_manifest(), get_current_keychain_token(), True)
         values = auto_windows(confirmed.get(target, {}), family)
+        trace.update(verified=values, identity_ok=current == target and key == target)
         if current != target or key != target or len(values) != 2 or min(values) <= threshold:
             notify('切号后未能确认新账号的两项实时额度，请核对账号和任务。', sound=False)
             return '已自动切换，额度复核未通过'
@@ -2897,6 +2971,8 @@ if __name__ == '__main__':
     parser.add_argument('-u', '--usage', action='store_true', help="Display Antigravity usage in Claude Code CLI style")
     parser.add_argument('--usage-gui', action='store_true', help="Open interactive Claude-style desktop usage dashboard")
     parser.add_argument('--usage-html', action='store_true', help="Generate usage dashboard HTML without opening a browser")
+    parser.add_argument('--resume-history',action='store_true',help="List recent and historical quota stops")
+    parser.add_argument('--resume-stopped',nargs=2,metavar=('ID','TIME'),help="Resume a selected historical stop")
     parser.add_argument('--auto-check', action='store_true', help="Check enabled automatic switching on menu bar timer")
     parser.add_argument('--usage-json', action='store_true', help="Print saved account quotas as JSON")
     parser.add_argument('--set-low-risk', choices=('on', 'off', 'true', 'false'),
@@ -2916,7 +2992,16 @@ if __name__ == '__main__':
     parser.add_argument('--get-token', action='store_true', help="Print currently active token to stdout")
     args = parser.parse_args()
 
-    if args.set_low_risk is not None or args.set_auto_refresh is not None:
+    if args.resume_history or args.resume_stopped:
+        import task_resume
+        if args.resume_history:
+            print(json.dumps(task_resume.history_rows(),ensure_ascii=False))
+        else:
+            cid,stamp=args.resume_stopped
+            with redirect_stdout(sys.stderr):
+                result=task_resume.manual_resume(sys.modules[__name__],cid,float(stamp))
+            print(result)
+    elif args.set_low_risk is not None or args.set_auto_refresh is not None:
         settings = load_settings()
         if args.set_low_risk is not None:
             settings['low_risk_mode'] = args.set_low_risk in ('on', 'true')

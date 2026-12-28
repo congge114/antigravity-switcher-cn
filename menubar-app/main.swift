@@ -468,6 +468,8 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private var lowRiskMode = true
     private var autoRefreshEnabled = true
     private var autoRefreshTimer: Timer?
+    private var readyTaskTimer: Timer?
+    private var lastReadyCheck: TimeInterval = 0
     private let autoRefreshInterval: TimeInterval = 60.0
     private var visibleAccounts: [QuotaAccount]?
     private var refreshing = false
@@ -713,6 +715,8 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     private func stopAutoRefreshTimer() {
         autoRefreshTimer?.invalidate()
         autoRefreshTimer = nil
+        readyTaskTimer?.invalidate()
+        readyTaskTimer = nil
     }
 
     private func scheduleAutoRefreshTimer() {
@@ -724,6 +728,30 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         timer.tolerance = 3.0
         RunLoop.main.add(timer, forMode: .common)
         autoRefreshTimer = timer
+        // This inexpensive local check never queries a provider unless a new
+        // fully stopped task needs a quota decision.
+        let ready = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
+            self?.checkStoppedTask()
+        }
+        ready.tolerance = 0.5
+        RunLoop.main.add(ready, forMode: .common)
+        readyTaskTimer = ready
+    }
+
+    private func checkStoppedTask() {
+        guard autoRefreshEnabled, autoSwitchButton?.state == .on, resumeButton?.state == .on,
+              !isSwitching, !refreshing,
+              let data = try? Data(contentsOf: resumeDirectory.appendingPathComponent("state.json")),
+              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              state["worker"] == nil,
+              let tasks = state["tasks"] as? [String: [String: Any]], tasks.count == 1,
+              let task = tasks.values.first, task["phase"] as? String == "ready",
+              task["kind"] as? String == "app",
+              let ts = task["ts"] as? TimeInterval, ts > lastReadyCheck else { return }
+        let age = Date().timeIntervalSince1970 - ts
+        guard age >= 12, age < 60 else { return }
+        lastReadyCheck = ts
+        onAutoRefreshTick()
     }
 
     private func onAutoRefreshTick() {
@@ -855,17 +883,99 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         resumeButton.frame = NSRect(x: 20, y: 82, width: 86, height: 26)
         resumeButton.toolTip = "自动切号开启时，跟随桌面任务模型。切号后在原工作目录通过 AGY CLI 继续。关闭不会中断已提交的任务。"
         content.view.addSubview(resumeButton)
-        resumeInfo.frame = NSRect(x: 114, y: 86, width: 296, height: 18)
+        resumeInfo.frame = NSRect(x: 114, y: 86, width: 203, height: 18)
         resumeInfo.font = .systemFont(ofSize: 12)
         resumeInfo.textColor = .secondaryLabelColor
         resumeInfo.lineBreakMode = .byTruncatingTail
         content.view.addSubview(resumeInfo)
+        let stops = NSButton(title: "暂停记录", target: self, action: #selector(showStops))
+        stops.bezelStyle = .rounded
+        stops.frame = NSRect(x: 319, y: 81, width: 96, height: 28)
+        content.view.addSubview(stops)
         resultButton.bezelStyle = .rounded
         resultButton.frame = NSRect(x: 414, y: 81, width: 110, height: 28)
         resultButton.target = self
         resultButton.action = #selector(openResumeResult)
         content.view.addSubview(resultButton)
         syncAutoSwitch()
+    }
+
+    private class StopPicker: NSPopUpButton {
+        var choices: [Bool] = []
+        weak var resume: NSButton?
+        @objc func changed() {
+            let index = indexOfSelectedItem
+            resume?.isEnabled = choices.indices.contains(index) && choices[index]
+        }
+    }
+
+    private struct StoppedTask: Decodable {
+        let id: String
+        let ts: TimeInterval
+        let project: String
+        let family: String
+        let reason: String
+        let status: String
+        let canRun: Bool
+
+        var description: String {
+            let states = ["recent": "刚停下 · 待自动续跑", "pending": "历史 · 待确认",
+                          "updated": "历史 · 已有新进展", "submitted": "已提交", "returned": "已返回",
+                          "review": "历史 · 需核对结果", "canceled": "已取消", "unknown": "早期记录 · 待核对"]
+            let date = DateFormatter()
+            date.dateFormat = "MM-dd HH:mm:ss"
+            return "\(date.string(from: Date(timeIntervalSince1970: ts)))   \(states[status] ?? status)   \(project) · \(id.prefix(8))   \(reason)"
+        }
+    }
+
+    @objc private func showStops() {
+        closePopover()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let rows = self.runProcess(["--resume-history"], captureOutput: true).flatMap {
+                try? JSONDecoder().decode([StoppedTask].self, from: $0)
+            }
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "任务暂停记录"
+                guard let rows = rows, !rows.isEmpty else {
+                    alert.informativeText = rows == nil ? "暂时无法读取记录。" : "过去 30 天没有可识别的暂停记录。"
+                    alert.runModal()
+                    return
+                }
+                let picker = StopPicker(frame: NSRect(x: 0, y: 0, width: 650, height: 28), pullsDown: false)
+                picker.autoenablesItems = false
+                for item in rows { picker.menu?.addItem(withTitle: item.description, action: nil, keyEquivalent: "") }
+                picker.selectItem(at: 0)
+                alert.accessoryView = picker
+                alert.informativeText = "10 分钟内刚停下的任务可自动续跑。历史任务只在你确认后交给当前账号，且须没有其他任务。早期记录仅供核对。"
+                alert.addButton(withTitle: "关闭")
+                let resume = alert.addButton(withTitle: "用当前账号续跑")
+                picker.resume = resume
+                picker.choices = rows.map { $0.canRun }
+                picker.target = picker
+                picker.action = #selector(StopPicker.changed)
+                picker.changed()
+                guard alert.runModal() == .alertSecondButtonReturn, rows.indices.contains(picker.indexOfSelectedItem) else { return }
+                let row = rows[picker.indexOfSelectedItem]
+                guard row.canRun else { return }
+                let confirm = NSAlert()
+                confirm.messageText = "确认续跑这条历史对话？"
+                confirm.informativeText = row.description + "\n将把进度交给当前账号的 AGY CLI。请先确认没有手动完成过该任务。"
+                confirm.addButton(withTitle: "取消")
+                confirm.addButton(withTitle: "确认续跑")
+                guard confirm.runModal() == .alertSecondButtonReturn else { return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let data = self.runProcess(["--resume-stopped", row.id, String(row.ts)], captureOutput: true)
+                    let message = data.flatMap { String(data: $0, encoding: .utf8) } ?? "续跑检查失败，请核对任务。"
+                    DispatchQueue.main.async {
+                        self.updateResumeInfo()
+                        let result = NSAlert()
+                        result.messageText = message
+                        result.runModal()
+                    }
+                }
+            }
+        }
     }
 
     @objc private func openResumeResult() {
@@ -884,6 +994,11 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
             resumeInfo.stringValue = "AGY CLI 正在后台续跑"
         } else if resumeButton.state != .on || !resumeButton.isEnabled {
             resumeInfo.stringValue = "已暂停"
+        } else if let tasks = state["tasks"] as? [String: [String: Any]], tasks.count == 1,
+                  let task = tasks.values.first, task["phase"] as? String == "ready",
+                  let ts = task["ts"] as? TimeInterval {
+            let age = Date().timeIntervalSince1970 - ts
+            resumeInfo.stringValue = age >= 0 && age < 600 ? "刚停下 · 等待自动续跑" : "历史暂停 · 需手动确认"
         } else if let tasks = state["tasks"] as? [String: Any], !tasks.isEmpty {
             resumeInfo.stringValue = "已检测到 \(tasks.count) 个桌面或待续任务"
         } else {

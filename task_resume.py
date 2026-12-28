@@ -18,7 +18,7 @@ APP = BASE / 'antigravity'
 CLI = BASE / 'antigravity-cli'
 UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 MARKER = 'AGY Switch 正在保存进度，切号后将从该步骤继续。'
-QUOTA = re.compile(r'quota (?:has been |is )?(?:exhausted|exceeded|depleted)|exceeded (?:your |the )?(?:model |weekly |usage )?quota|(?:weekly|5.hour|usage|model) (?:quota |usage )?limit (?:has been )?(?:reached|exceeded)|(?:额度|配额).{0,10}(?:用尽|耗尽|已满|不足|超限)|(?:达到|超出).{0,10}(?:配额|额度|用量上限)', re.I)
+QUOTA = re.compile(r'\b(?:individual|third[- ]party|model|weekly|5[- ]hour) quota (?:has been |is )?reached\b|quota (?:has been |is )?(?:exhausted|exceeded|depleted)|exceeded (?:your |the )?(?:model |weekly |usage )?quota|(?:weekly|5.hour|usage|model) (?:quota |usage )?limit (?:has been )?(?:reached|exceeded)|(?:额度|配额).{0,10}(?:用尽|耗尽|已满|不足|超限)|(?:达到|超出).{0,10}(?:配额|额度|用量上限)', re.I)
 
 def read(path):
     try:
@@ -39,8 +39,10 @@ def ledger():
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read(ROOT / 'state.json')
         state.setdefault('tasks', {})
+        before = json.dumps(state, sort_keys=True)
         yield state
-        save(ROOT / 'state.json', state)
+        if json.dumps(state, sort_keys=True) != before:
+            save(ROOT / 'state.json', state)
 
 def enabled():
     cfg = read(ACCOUNTS / 'settings.json')
@@ -70,6 +72,106 @@ def family(model):
         return 'claude'
     return ''
 
+RECENT_SECONDS = 10 * 60
+HISTORY_SECONDS = 30 * 86400
+
+
+def remember(state, task, status='pending'):
+    """Keep only lifecycle metadata, not prompts, results, or tool output."""
+    history = state.setdefault('history', {})
+    history[task['id']] = dict(task, history_status=status)
+    for item in sorted(history.values(), key=lambda t:t['ts'], reverse=True)[100:]:
+        history.pop(item['id'], None)
+
+
+def expire(state, now):
+    history = state.get('history', {})
+    for cid, item in list(history.items()):
+        if now - item['ts'] > HISTORY_SECONDS:
+            history.pop(cid)
+    for cid, t in list(state['tasks'].items()):
+        age = now - t['ts']
+        if t['phase']=='ready' and not 0 <= age < RECENT_SECONDS:
+            if 0 <= age <= HISTORY_SECONDS:
+                remember(state,t)
+            del state['tasks'][cid]
+        elif age > 86400:
+            del state['tasks'][cid]
+
+
+def changed_since(t):
+    # A later user turn, cancellation, or agent activity invalidates the old stop.
+    import datetime
+    path = transcript(t['id'], t['kind'])
+    if not path.exists():
+        path = path.with_name('transcript_full.jsonl')
+    try:
+        base = APP if t['kind']=='app' else CLI
+        if path.is_symlink() or path.resolve() != base.resolve() / path.relative_to(base):
+            return True
+        with path.open('rb') as f:
+            f.seek(max(0, path.stat().st_size-131072))
+            if f.tell():
+                f.readline()
+            for line in f:
+                row = json.loads(line)
+                if row.get('type') not in ('USER_INPUT','PLANNER_RESPONSE') and row.get('status')!='CANCELED':
+                    continue
+                stamp = row.get('created_at')
+                if stamp and datetime.datetime.fromisoformat(stamp.replace('Z','+00:00')).timestamp() > t['ts']:
+                    return True
+    except (OSError,ValueError,TypeError,AttributeError):
+        return True
+    return False
+
+
+def history_rows():
+    now = time.time()
+    with ledger() as state:
+        expire(state,now)
+        history = dict(state.get('history',{}))
+        current = dict(state['tasks'])
+    for cid,t in current.items():
+        if t['phase']=='ready':
+            history[cid] = dict(t,history_status='recent')
+    rows = []
+    for t in sorted(history.values(), key=lambda t:t['ts'], reverse=True):
+        status=t['history_status']
+        if status in ('recent','pending') and changed_since(t):
+            status='updated'
+        can_run = status=='pending' and bool(resumable(t)) and enabled() and not current and not state.get('worker')
+        rows.append(dict(id=t['id'], ts=t['ts'], project=Path(t['cwd']).name, family=t['family'],
+                         reason='额度耗尽时切号 · 原因未确认' if t.get('legacy') else ('额度耗尽' if t.get('exhausted') else '切号前暂停'),
+                         status=status, canRun=can_run))
+    return rows
+
+
+def manual_resume(core, cid, stamp):
+    """Require explicit selection, an unchanged checkpoint, and fresh quota."""
+    if not enabled() or not UUID.fullmatch(cid):
+        return '请先启用自动切号和续跑'
+    with ledger() as state:
+        expire(state,time.time())
+        t=state.get('history',{}).get(cid)
+        if state['tasks'] or state.get('worker'):
+            return '有其他任务正在运行或等待处理'
+        if (not t or t.get('history_status')!='pending' or t['ts']!=stamp
+                or not resumable(t) or t['owner'] not in read(ACCOUNTS/'settings.json').get('resume_accounts',[])):
+            return '记录已变化，或原工作目录、账号不可用'
+    context=checkpoint(t)
+    if not context or changed_since(t):
+        return '原会话已更新或进度不可用，未重复提交'
+    fresh={}
+    _,key=core.collect_all_accounts_usage(force_refresh=True,low_risk=True,live=fresh)
+    values=core.auto_windows(fresh.get(key,{}),t['family'])
+    policy=core.auto_policy()
+    if not policy or not allowed(key) or len(values)!=2 or min(values)<=policy[1]:
+        return '当前账号未通过实时额度或授权检查'
+    if dispatch(t,key,context,core.find_agy_bin(),manual=True):
+        return '已启动后台续跑，请在续跑结果中查看'
+    return '状态已变化，未提交任务'
+
+
 def hook(event):
     if not enabled():
         # A new turn or cancellation invalidates an older checkpoint even while disabled.
@@ -80,13 +182,34 @@ def hook(event):
     cid = event.get('conversationId') or ''
     if not UUID.fullmatch(cid) or (event.get('rootConversationId') or cid) != cid:
         return {}
-    if Path(event.get('transcriptPath') or '').expanduser() != transcript(cid):
+    # App 2.43 emits the full log path, while earlier clients can report the
+    # compact log. Match both names only inside this desktop conversation.
+    path = Path(event.get('transcriptPath') or '').expanduser()
+    compact = transcript(cid)
+    if path not in (compact, compact.with_name('transcript_full.jsonl')):
         return {}  # Do not capture unrelated terminal, ACP or IDE sessions.
     name = event.get('hookEventName')
     now = time.time()
     with ledger() as state:
+        expire(state, now)
         tasks = state['tasks']
         task = tasks.get(cid)
+        previous = state.get('history', {}).get(cid)
+        if name == 'PreInvocation':
+            if task and task['phase']=='ready':
+                remember(state, task, 'updated')
+            elif previous and previous['history_status']=='pending':
+                previous['history_status']='updated'
+            # A new root conversation should not inherit a previous one's auto-resume.
+            for other, row in list(tasks.items()):
+                if other != cid and row['phase']=='ready':
+                    remember(state, row)
+                    tasks.pop(other)
+        elif name=='Stop' and event.get('terminationReason')=='USER_CANCELED' and previous:
+            previous['history_status']='canceled'
+        # Only keep lifecycle markers, never hook inputs, errors, or task contents.
+        state['last_hook'] = dict(ts=now, event=name if name in ('PreInvocation','Stop','PreToolUse') else 'other',
+                                  full=path.name == 'transcript_full.jsonl')
         if name == 'PreInvocation':
             model = event.get('modelName') or ''
             owner = allowed(read(ACCOUNTS / 'usage_cache.json').get('active_key'))
@@ -112,6 +235,10 @@ def hook(event):
             planned = task['phase'] == 'pausing' and (reason == 'TERMINAL_CUSTOM_HOOK'
                       or (reason == 'ERROR' and MARKER in err))
             exhausted = reason == 'ERROR' and QUOTA.search(err) and task['phase'] != 'waiting'
+            state['last_hook'].update(idle=event.get('fullyIdle') is True,
+                                      quota=bool(exhausted), planned=bool(planned))
+            if task['phase']=='ready' and (planned or exhausted):
+                return {}  # A repeated Stop must not restart the age clock.
             if event.get('fullyIdle') is not True:
                 task.update(phase='busy', ts=now)
             elif planned or exhausted:
@@ -128,10 +255,15 @@ def resumable(t):
 
 def checkpoint(t):
     """Bound the handoff to user requests, visible replies and tool progress. No raw tool output."""
+    if not UUID.fullmatch(t['id']):
+        return None
     path = transcript(t['id'], t['kind'])
     users, progress = [], []
     try:
-        if path.is_symlink() or not path.resolve().is_relative_to((APP if t['kind']=='app' else CLI).resolve()):
+        if not path.exists() and not path.is_symlink():
+            path = path.with_name('transcript_full.jsonl')
+        base = APP if t['kind']=='app' else CLI
+        if path.resolve() != base.resolve() / path.relative_to(base):
             return None
         with path.open() as f:
             for line in f:
@@ -166,14 +298,16 @@ def inspect(active):
             return None, '正在续跑' if time.time()-state['worker']['ts'] < 86400 else '请核对上次续跑结果'
         tasks = state['tasks']
         now = time.time()
-        for key,t in list(tasks.items()):
-            if now-t['ts'] > 86400 or (t['phase']=='ready' and now-t['ts']>1800):
-                del tasks[key]
+        expire(state,now)
         if not tasks:
             return None, ''
         if len(tasks)>1:
             return None, '多个任务，等待空闲'
         t = next(iter(tasks.values()))
+        if t['phase']=='ready' and changed_since(t):
+            remember(state,t,'updated')
+            del tasks[t['id']]
+            return None, '原会话已更新，已取消续跑'
         if not resumable(t) or t['owner'] != allowed(active):
             return None, '任务信息不全，暂缓切号'
         if t['phase'] not in ('ready','running'):
@@ -189,13 +323,21 @@ def arm(t):
             return True
     return False
 
-def dispatch(t, target, context, agy):
+def dispatch(t, target, context, agy, *, manual=False):
     """Claim exactly once before launch. Never replay a possibly submitted task."""
-    if not agy or not enabled() or not allowed(target) or allowed(target)==t['owner']:
+    if not agy or not enabled() or not allowed(target) or changed_since(t):
         return False
     with ledger() as state:
-        if state.get('worker') or list(state['tasks'].values()) != [t]:
+        if state.get('worker') or t['phase']!='ready':
             return False
+        if manual:
+            if (state['tasks'] or t.get('history_status')!='pending'
+                    or state.get('history',{}).get(t['id'])!=t):
+                return False
+        elif (allowed(target)==t['owner'] or list(state['tasks'].values()) != [t]
+              or not 0 <= time.time()-t['ts'] < RECENT_SECONDS):
+            return False
+        remember(state,t,'submitted')
         state['tasks'].clear()
         job = dict(task=t, target=allowed(target), context=context, agy=agy, ts=time.time())
         save(ROOT/'pending.json',job)
@@ -247,6 +389,9 @@ def finish(job,result,note):
         if state.get('worker',{}).get('ts') != job['ts']:
             return
         state.pop('worker')
+        old=state.get('history',{}).get(job['task']['id'])
+        if old and old['ts']==job['task']['ts']:
+            old['history_status']='returned' if result.get('status')=='SUCCESS' else 'review'
         if cid and result.get('status')=='ERROR' and QUOTA.search(str(result.get('error',''))) and enabled():
             t=dict(job['task'],id=cid,kind='cli',owner=job['target'],ts=time.time(),phase='ready',exhausted=True)
             state['tasks'][cid]=t
@@ -282,7 +427,7 @@ def worker():
             safe=not state['tasks'] and state.get('worker',{}).get('pid')==os.getpid()
         if (safe and enabled() and allowed(key)==job['target'] and job['target'] and
                 job['agy']==core.find_agy_bin() and resumable(job['task']) and time.time()-job['ts']<90 and
-                checkpoint(job['task'])==job['context']):
+                not changed_since(job['task']) and checkpoint(job['task'])==job['context']):
             note='续跑中断，未自动重复提交'
             result=run_cli(job)
             if result.get('status')=='SUCCESS':
